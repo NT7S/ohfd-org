@@ -568,10 +568,40 @@ async function handlePostSpot(request, env, nowSec) {
 }
 
 /**
- * Add security headers to static HTML/asset responses served via env.ASSETS.
+ * Infer a canonical Content-Type from the request pathname when env.ASSETS omits it.
+ */
+function inferContentType(pathname) {
+  const lower = pathname.toLowerCase();
+  if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+  if (lower.endsWith(".wasm")) return "application/wasm";
+  if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".ico")) return "image/x-icon";
+  if (lower.endsWith(".txt")) return "text/plain; charset=utf-8";
+  if (lower.endsWith("/") || lower.endsWith(".html") || !lower.split("/").pop().includes(".")) {
+    return "text/html; charset=utf-8";
+  }
+  return "";
+}
+
+/**
+ * Add security headers (and guaranteed Content-Type) to static HTML/asset responses served via env.ASSETS.
  */
 function withSecurityHeaders(response, pathname) {
   const headers = new Headers(response.headers);
+  const existingCt = (headers.get("Content-Type") || "").trim().toLowerCase();
+  if (
+    response.status >= 200 &&
+    response.status < 300 &&
+    (!existingCt || existingCt === "application/octet-stream")
+  ) {
+    const inferred = inferContentType(pathname);
+    if (inferred) {
+      headers.set("Content-Type", inferred);
+    }
+  }
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   headers.set("X-Frame-Options", "SAMEORIGIN");

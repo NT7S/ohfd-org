@@ -108,6 +108,25 @@ test("API: health, bands, canonical redirects, and CSP headers", async () => {
   const bands = await (await worker.fetch(new Request("https://ohfd.org/api/v1/bands"), env)).json();
   assert.equal(bands.ok, true);
   assert.ok(bands.bands.some((b) => b.band === "20m" && b.dial_hz === 14085000));
+
+  // Even when env.ASSETS returns no Content-Type, Worker infers canonical MIME + CSP
+  const bareEnv = {
+    ...env,
+    ASSETS: {
+      async fetch() {
+        return new Response(new Uint8Array([98, 111, 100, 121]), { status: 200 });
+      },
+    },
+  };
+  const rootBare = await worker.fetch(new Request("https://ohfd.org/"), bareEnv);
+  assert.equal(rootBare.headers.get("Content-Type"), "text/html; charset=utf-8");
+  assert.match(rootBare.headers.get("Content-Security-Policy"), /default-src 'self'/);
+  const cssBare = await worker.fetch(new Request("https://ohfd.org/styles.css"), bareEnv);
+  assert.equal(cssBare.headers.get("Content-Type"), "text/css; charset=utf-8");
+  const jsBare = await worker.fetch(new Request("https://ohfd.org/app.js"), bareEnv);
+  assert.equal(jsBare.headers.get("Content-Type"), "application/javascript; charset=utf-8");
+  const wasmBare = await worker.fetch(new Request("https://ohfd.org/tx/ohfd_encode.wasm"), bareEnv);
+  assert.equal(wasmBare.headers.get("Content-Type"), "application/wasm");
 });
 
 test("API: skimmers directory static seeding, heartbeat upsert, token auth & validation", async () => {
