@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OHFD.ORG — Live Skimmer Directory, Telemetry &amp; WASM TX Hub</title>
+  <meta name="description" content="Real-time QRSS-Plus style skimmer directory, live telemetry & Sub-Milliwatt Club leaderboard, and browser WASM audio generator for OHFD30/OHFD60/OHFD120 asynchronous deep-SNR HF beacons." />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <nav class="site-nav" aria-label="Primary">
+    <a class="site-brand" href="/" data-route="directory">OHFD.ORG <span class="pill">LIVE</span></a>
+    <div class="nav-links">
+      <a href="/" data-route="directory" class="active">Skimmer Directory</a>
+      <a href="/tx/">TX Generator (WASM)</a>
+      <a href="/spots" data-route="spots">Live Spots &amp; Sub-mW</a>
+      <a href="/start" data-route="start">Quickstart &amp; Dials</a>
+    </div>
+    <div class="live-summary" id="nav-summary" title="Live skimmer status">
+      <span class="dot online"></span><span>Loading...</span>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="hero-inner">
+      <div>
+        <h1 id="hero-title">OHFD Skimmer &amp; Monitor Directory</h1>
+        <p id="hero-sub">Zero clock, zero GPS, zero NTP. See which bands have active OHFD30 / OHFD60 / OHFD120 ears on right now before firing up your 10 mW beacon.</p>
+      </div>
+      <div class="hero-actions">
+        <a class="btn primary" href="/tx/">Try OHFD TX in Browser &rarr;</a>
+        <a class="btn" href="https://pskreporter.info/pskmap.html?preset&amp;callsign=ZZZZZ&amp;mode=OHFD30&amp;timerange=86400" target="_blank" rel="noopener">PSKReporter Map</a>
+        <a class="btn" href="https://aprs.fi/" target="_blank" rel="noopener">aprs.fi</a>
+        <a class="btn" href="https://amateur.sondehub.org/" target="_blank" rel="noopener">SondeHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ==================== VIEW 1: SKIMMER DIRECTORY ==================== -->
+    <section id="view-directory" class="view active">
+      <div class="card">
+        <div class="card-header">
+          <h2>Active Ears by Band (Click a Band to Filter)</h2>
+          <div class="filter-row">
+            <button class="chip active" id="btn-all-bands">All Bands</button>
+            <button class="chip active" data-region="ALL">All Regions</button>
+            <button class="chip" data-region="NA">NA</button>
+            <button class="chip" data-region="EU">EU</button>
+            <button class="chip" data-region="AS">AS</button>
+            <button class="chip" data-region="OC">OC</button>
+            <button class="chip" data-region="SA">SA</button>
+            <button class="chip" data-region="AF">AF</button>
+          </div>
+        </div>
+        <div id="band-matrix" class="band-matrix"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Skimmer Coverage Map</h2>
+          <span class="mono small muted" id="map-caption">All bands</span>
+        </div>
+        <div class="map-wrap">
+          <svg id="world-map" viewBox="0 0 1000 500" role="img" aria-label="World map of OHFD skimmers"></svg>
+          <div id="map-tooltip" class="map-tooltip"></div>
+        </div>
+        <div class="map-legend">
+          <span><i class="dot online"></i> Online (&lt; 15m live heartbeat)</span>
+          <span><i class="dot stale"></i> Stale (15&ndash;60m)</span>
+          <span><i class="dot listed"></i> Directory Listed (IonoSpotter / KiwiSDR / OpenWebRX+)</span>
+          <span><i class="dot offline"></i> Offline (&gt; 60m)</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Skimmer Stations (<span id="skimmer-count">0</span>)</h2>
+          <button class="btn tiny" id="btn-refresh-skimmers">Refresh</button>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Callsign</th>
+                <th>Grid / Region</th>
+                <th>Bands Monitored</th>
+                <th>Receiver / Software</th>
+                <th>24h Spots</th>
+                <th>Links</th>
+              </tr>
+            </thead>
+            <tbody id="skimmers-tbody">
+              <tr><td colspan="7" class="muted">Loading skimmers...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Add Your Skimmer to OHFD.ORG</h2>
+          <a class="btn tiny" href="/start" data-route="start">Full 10-Minute Guide &rarr;</a>
+        </div>
+        <div class="grid-2">
+          <div>
+            <h3>Option A &mdash; Automatic Live Heartbeat (<code>ohfd-decode</code>)</h3>
+            <p class="small muted">Send a lightweight 10-minute heartbeat (no account or API key needed) and appear with a live green badge automatically:</p>
+            <pre class="code-block">ohfd-decode --rate 12000 --dial 14.085M \
+  --rx-call YOURCALL --rx-grid CN85kc \
+  --rig "KiwiSDR" --antenna "EFHW" \
+  --pskreporter --directory-url https://ohfd.org</pre>
+          </div>
+          <div>
+            <h3>Option B &mdash; Static Directory Listing (IonoSpotter / WebSDR)</h3>
+            <p class="small muted">Running <a href="https://github.com/ok1hra/ionospotter" target="_blank" rel="noopener">IonoSpotter</a>, a public KiwiSDR, or OpenWebRX+? Open a 10-line PR adding your station to <code>data/static_skimmers.json</code> on <a href="https://github.com/NT7S/ohfd-org" target="_blank" rel="noopener">github.com/NT7S/ohfd-org</a>, or post a heartbeat to <code>POST https://ohfd.org/api/v1/heartbeat</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: LIVE SPOTS & SUB-MW ==================== -->
+    <section id="view-spots" class="view">
+      <div class="grid-3" style="margin-bottom: 1.1rem;">
+        <div class="stat-box">
+          <div class="stat-label">OHFD Spots (24h)</div>
+          <div class="stat-val" id="stat-spots-24h">&mdash;</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Unique Beacons (24h)</div>
+          <div class="stat-val" id="stat-tx-24h">&mdash;</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Reporting Skimmers (24h)</div>
+          <div class="stat-val" id="stat-rx-24h">&mdash;</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Sub-Milliwatt Club Leaderboard (&le; 0 dBm / 1 mW &mdash; Last 30 Days)</h2>
+          <span class="small muted">Ranked by great-circle km per milliwatt</span>
+        </div>
+        <div id="submw-container"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Live Decoded Spots &amp; Telemetry Feed</h2>
+          <div class="filter-row">
+            <select id="spot-band-filter" class="btn tiny">
+              <option value="">All Bands</option>
+            </select>
+            <select id="spot-tier-filter" class="btn tiny">
+              <option value="">All Tiers</option>
+              <option value="OHFD30">OHFD30</option>
+              <option value="OHFD60">OHFD60</option>
+              <option value="OHFD120">OHFD120</option>
+            </select>
+            <label class="small muted" style="display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
+              <input type="checkbox" id="spot-submw-only" /> &le; 0 dBm only
+            </label>
+            <button class="btn tiny" id="btn-refresh-spots">Refresh</button>
+          </div>
+        </div>
+        <div id="spots-container"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: QUICKSTART & DIALS ==================== -->
+    <section id="view-start" class="view">
+      <div class="card">
+        <div class="card-header">
+          <h2>OHFD Calling Frequencies (USB-DATA)</h2>
+          <span class="small muted">OHFD sub-band occupies 2500&ndash;2700 Hz (center 2600 Hz) inside USB passband</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Band</th>
+                <th>USB Dial Frequency</th>
+                <th>OHFD Center RF (+2.6 kHz)</th>
+                <th>Copy Dial</th>
+              </tr>
+            </thead>
+            <tbody id="dials-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Transmit OHFD in 3 Ways</h2>
+          <h3>1. Zero-Hardware Browser Test</h3>
+          <p class="small muted">Generate live WebAudio OHFD30 / OHFD60 / OHFD120 tones or download a simulated noisy <code>.wav</code> with our <a href="/tx/">100% client-side WASM generator</a>.</p>
+          <h3>2. Arduino + Si5351 (<code>Etherkit JTEncode v1.6.0</code>)</h3>
+          <p class="small muted">Fits on an Arduino UNO, Nano, or ATtiny3226 (~126 B stack, ~810 B PROGMEM). Install <strong>Etherkit JTEncode</strong> v1.6.0+ and open <code>OHFD_Beacon_Si5351.ino</code>.</p>
+          <p><a class="btn tiny" href="https://github.com/etherkit/JTEncode/releases/tag/v1.6.0" target="_blank" rel="noopener">JTEncode v1.6.0 Release</a></p>
+          <h3>3. Sundial &mdash; Clockless Solar Supercap Beacon</h3>
+          <p class="small muted">ATtiny3226 + Si5351A + 25 MHz TCXO + solar cell + supercapacitor + optional BME280 weather sensor in a PETG enclosure. Wakes at dawn with no GPS or RTC and posts straight to <code>aprs.fi</code>.</p>
+          <p><a class="btn tiny" href="https://github.com/NT7S/open-hf-2800" target="_blank" rel="noopener">open-hf-2800 Project</a></p>
+        </div>
+
+        <div class="card">
+          <h2>10-Minute Skimmer Recipes</h2>
+          <h3>KiwiSDR Local Pipe</h3>
+          <pre class="code-block">kiwirecorder.py -s localhost -p 8073 \
+  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
+ohfd-decode --rate 12000 --format s16le --dial 14.085M \
+  --rx-call YOURCALL --rx-grid CN85kc --pskreporter --pretty</pre>
+          <h3 style="margin-top:0.9rem;">KA9Q-radio (<code>radiod</code>) Multicast RTP</h3>
+          <pre class="code-block">ohfd-decode --udp 239.1.2.3:5004 --rtp --rate 12000 \
+  --dial 14.085M --rx-call YOURCALL --rx-grid CN85kc \
+  --rig "RX888 MkII" --pskreporter --sondehub</pre>
+          <h3 style="margin-top:0.9rem;">RTL-SDR v4 Direct</h3>
+          <pre class="code-block">rtl_fm -M usb -f 14085000 -s 12000 -p 0 - | \
+ohfd-decode --rate 12000 --format s16le --dial 14.085M \
+  --rx-call YOURCALL --rx-grid CN85kc --pskreporter</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Public Directory API (JSON)</h2>
+          <span class="mono small muted">https://ohfd.org/api/v1/*</span>
+        </div>
+        <div class="grid-2">
+          <div>
+            <h3><code>POST /api/v1/heartbeat</code></h3>
+            <pre class="code-block">{
+  "callsign": "NT7S",
+  "grid": "CN85kc",
+  "bands": ["20m", "30m", "40m"],
+  "software": "ohfd-decode 0.6.1",
+  "rig": "KiwiSDR",
+  "antenna": "EFHW 40-10m",
+  "web_url": "https://ohfd.org",
+  "spots_24h": 12
+}</pre>
+          </div>
+          <div>
+            <h3><code>POST /api/v1/spot</code></h3>
+            <pre class="code-block">{
+  "tx_call": "NT7S", "tx_ssid": 2, "tx_grid": "CN85kc",
+  "tx_pwr_dbm": -10, "tier": "OHFD30", "schema_id": 2,
+  "telemetry": { "voltage_v": 4.8, "temp_c": 19, "pressure_hpa": 1016 },
+  "rx_call": "OK1HRA", "rx_grid": "JO70",
+  "freq_hz": 14087600, "snr_db": -18.4
+}</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <strong>OHFD.ORG</strong> &mdash; Community hub for <a href="https://ohf2800.org" target="_blank" rel="noopener">open-hf-2800</a> OHFD30 / OHFD60 / OHFD120 asynchronous weak-signal beacons &bull;
+    <a href="https://github.com/NT7S/open-hf-2800" target="_blank" rel="noopener">open-hf-2800</a> &bull;
+    <a href="https://github.com/NT7S/ohfd-org" target="_blank" rel="noopener">ohfd-org source</a> &bull;
+    <a href="https://github.com/etherkit/JTEncode" target="_blank" rel="noopener">JTEncode</a>
+  </footer>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "ohfd-org",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OHFD Live — QRSS-Plus Skimmer Directory, WASM Audio Generator & Live Telemetry Hub (ohfd.org)",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply ohfd-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply ohfd-db --remote"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

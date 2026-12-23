@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ohfd-org",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ohfd-db",
+      "database_id": "2f2e9867-6325-4b77-80d3-456c79dcf23e",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "routes": [
+    { "pattern": "ohfd.org", "custom_domain": true },
+    { "pattern": "www.ohfd.org", "custom_domain": true }
+  ],
+  "triggers": {
+    "crons": ["0 4 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.25
+    }
+  },
+  "vars": {
+    "SITE_NAME": "OHFD Live",
+    "PRIMARY_HOST": "ohfd.org",
+    "SPOT_RETENTION_DAYS": "30"
+  }
+}

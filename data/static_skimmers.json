@@ -1,0 +1,22 @@
+[
+  {
+    "callsign": "NT7S",
+    "grid": "CN85kc",
+    "bands": ["20m", "30m", "40m"],
+    "software": "ohfd-decode",
+    "rig": "Reference Monitor (Amity, OR)",
+    "antenna": "HF Wire / SDR",
+    "web_url": "https://github.com/NT7S/open-hf-2800",
+    "notes": "OHFD reference skimmer (Pacific Northwest, US)"
+  },
+  {
+    "callsign": "OK1HRA",
+    "grid": "JO70",
+    "bands": ["20m", "30m", "40m"],
+    "software": "IonoSpotter",
+    "rig": "Broadband SDR (Czechia)",
+    "antenna": "Multi-band HF",
+    "web_url": "https://github.com/ok1hra/ionospotter",
+    "notes": "IonoSpotter OHFD30/60/120 & OHF500 skimmer (Central Europe)"
+  }
+]

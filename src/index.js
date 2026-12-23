@@ -1,0 +1,697 @@
+/**
+ * OHFD Live (ohfd.org) — Cloudflare Worker + D1 + Static Assets
+ *
+ * API Endpoints:
+ *   GET  /api/v1/health     — Service liveness check
+ *   GET  /api/v1/bands      — Canonical OHFD calling frequencies
+ *   GET  /api/v1/skimmers   — Merged live (D1) + listed (static) QRSS-Plus skimmer directory
+ *   POST /api/v1/heartbeat  — Opt-in 10-minute skimmer heartbeat from ohfd-decode / ohf-modemd
+ *   GET  /api/v1/spots      — Recent decoded OHFD spots, telemetry cards & Sub-Milliwatt leaderboard
+ *   POST /api/v1/spot       — Opt-in decoded OHFD spot ingestion with server-side dedupe & km/mW
+ */
+
+import staticSkimmers from "../data/static_skimmers.json" with { type: "json" };
+import {
+  OHFD_BANDS,
+  VALID_BAND_SET,
+  classifyRegion,
+  computeKmPerMw,
+  distanceKm,
+  gridToLatLon,
+  normalizeGrid,
+} from "./geo.js";
+import {
+  readJsonBody,
+  sha256Hex,
+  timingSafeHexEqual,
+  validateHeartbeat,
+  validateSpot,
+} from "./validate.js";
+
+const MAX_HEARTBEAT_BYTES = 2048;
+const MAX_SPOT_BYTES = 4096;
+
+const ONLINE_WINDOW_SEC = 15 * 60;      // < 15 min = online (green)
+const STALE_WINDOW_SEC = 60 * 60;       // 15..60 min = stale (amber)
+const DIRECTORY_MAX_AGE_SEC = 7 * 86400; // hide live skimmers unseen > 7 days
+
+const HEARTBEAT_COOLDOWN_SEC = 240;     // 1 write per callsign every 4 minutes
+const IP_WINDOW_SEC = 60;
+const IP_MAX_HEARTBEATS_PER_MIN = 12;
+const IP_MAX_SPOTS_PER_MIN = 60;
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function logEvent(level, event, details = {}) {
+  const entry = JSON.stringify({ ts: new Date().toISOString(), level, event, ...details });
+  if (level === "error") console.error(entry);
+  else console.log(entry);
+}
+
+/**
+ * Stateless D1-backed fixed-window rate limiter.
+ * Returns { allowed: boolean, count: number }.
+ */
+async function checkRateLimit(db, key, limit, windowSec, nowSec) {
+  const bucketStart = nowSec - (nowSec % windowSec);
+  const existing = await db
+    .prepare("SELECT count, window_ts FROM rate_limits WHERE key = ?")
+    .bind(key)
+    .first();
+
+  if (!existing || existing.window_ts < bucketStart) {
+    await db
+      .prepare(
+        "INSERT INTO rate_limits (key, count, window_ts) VALUES (?, 1, ?) " +
+          "ON CONFLICT(key) DO UPDATE SET count = 1, window_ts = excluded.window_ts"
+      )
+      .bind(key, bucketStart)
+      .run();
+    return { allowed: true, count: 1 };
+  }
+
+  if (existing.count >= limit) {
+    return { allowed: false, count: existing.count };
+  }
+
+  await db
+    .prepare("UPDATE rate_limits SET count = count + 1 WHERE key = ?")
+    .bind(key)
+    .run();
+  return { allowed: true, count: existing.count + 1 };
+}
+
+function getClientIpHash(request) {
+  const ip =
+    request.headers.get("CF-Connecting-IP") ||
+    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+    "unknown";
+  return sha256Hex(`ohfd-ip-v1:${ip}`);
+}
+
+function computeSkimmerStatus(lastSeenTs, nowSec) {
+  const age = Math.max(0, nowSec - lastSeenTs);
+  if (age <= ONLINE_WINDOW_SEC) return "online";
+  if (age <= STALE_WINDOW_SEC) return "stale";
+  return "offline";
+}
+
+function safeJsonArray(str) {
+  try {
+    const v = JSON.parse(str);
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeJsonObject(str) {
+  if (!str) return null;
+  try {
+    const v = JSON.parse(str);
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GET /api/v1/skimmers
+ */
+async function handleGetSkimmers(url, env, nowSec) {
+  const bandFilter = url.searchParams.get("band")?.trim().toLowerCase() || "";
+  if (bandFilter && !VALID_BAND_SET.has(bandFilter)) {
+    return jsonResponse({ ok: false, error: "Invalid band filter" }, 400);
+  }
+
+  const cutoff = nowSec - DIRECTORY_MAX_AGE_SEC;
+  const rows = await env.DB.prepare(
+    "SELECT callsign, grid, lat, lon, region, bands_json, dials_json, software, rig, antenna, web_url, spots_24h, first_seen_ts, last_seen_ts " +
+      "FROM skimmers WHERE last_seen_ts >= ? ORDER BY last_seen_ts DESC LIMIT 500"
+  )
+    .bind(cutoff)
+    .all();
+
+  // Compute live 24h spot counts from spots table to complement self-reported counts
+  const spotCounts = await env.DB.prepare(
+    "SELECT rx_call, COUNT(*) AS cnt FROM spots WHERE ts >= ? GROUP BY rx_call"
+  )
+    .bind(nowSec - 86400)
+    .all();
+  const dbSpotCountMap = new Map();
+  for (const r of spotCounts.results || []) {
+    dbSpotCountMap.set(r.rx_call, Number(r.cnt) || 0);
+  }
+
+  const mergedMap = new Map();
+
+  // 1. Live D1 heartbeats first (take precedence over static listings)
+  for (const r of rows.results || []) {
+    const bands = safeJsonArray(r.bands_json);
+    const dials = safeJsonArray(r.dials_json);
+    const status = computeSkimmerStatus(r.last_seen_ts, nowSec);
+    const spots24h = Math.max(Number(r.spots_24h) || 0, dbSpotCountMap.get(r.callsign) || 0);
+    mergedMap.set(r.callsign, {
+      callsign: r.callsign,
+      grid: r.grid,
+      lat: r.lat,
+      lon: r.lon,
+      region: r.region,
+      bands,
+      dials_hz: dials,
+      software: r.software,
+      rig: r.rig,
+      antenna: r.antenna,
+      web_url: r.web_url,
+      spots_24h: spots24h,
+      source: "live",
+      status,
+      last_seen_ts: r.last_seen_ts,
+      age_sec: Math.max(0, nowSec - r.last_seen_ts),
+      notes: "",
+    });
+  }
+
+  // 2. Merge curated static listings (e.g., IonoSpotter / KiwiSDR stations)
+  for (const entry of staticSkimmers) {
+    const call = String(entry.callsign || "").trim().toUpperCase();
+    if (!call || mergedMap.has(call)) continue;
+    const grid = normalizeGrid(entry.grid);
+    const coords = grid ? gridToLatLon(grid) : null;
+    if (!coords) continue;
+    const bands = (entry.bands || []).filter((b) => VALID_BAND_SET.has(b));
+    mergedMap.set(call, {
+      callsign: call,
+      grid,
+      lat: coords.lat,
+      lon: coords.lon,
+      region: classifyRegion(coords.lat, coords.lon),
+      bands,
+      dials_hz: [],
+      software: entry.software || "Listed",
+      rig: entry.rig || "",
+      antenna: entry.antenna || "",
+      web_url: entry.web_url || "",
+      spots_24h: dbSpotCountMap.get(call) || 0,
+      source: "listed",
+      status: "listed",
+      last_seen_ts: null,
+      age_sec: null,
+      notes: entry.notes || "",
+    });
+  }
+
+  const allSkimmers = [...mergedMap.values()];
+
+  // Build per-band summary counts across ALL skimmers (unfiltered, for the top band matrix)
+  const bandMatrix = OHFD_BANDS.map((b) => ({
+    band: b.band,
+    dial_hz: b.dial_hz,
+    center_hz: b.center_hz,
+    label: b.label,
+    online: 0,
+    stale: 0,
+    listed: 0,
+    offline: 0,
+  }));
+  const bandLookup = new Map(bandMatrix.map((b) => [b.band, b]));
+
+  let totalOnline = 0;
+  let totalStale = 0;
+  let totalListed = 0;
+  for (const sk of allSkimmers) {
+    if (sk.status === "online") totalOnline++;
+    else if (sk.status === "stale") totalStale++;
+    else if (sk.status === "listed") totalListed++;
+
+    for (const band of sk.bands) {
+      const slot = bandLookup.get(band);
+      if (slot && sk.status in slot) {
+        slot[sk.status]++;
+      }
+    }
+  }
+
+  const filtered = bandFilter
+    ? allSkimmers.filter((s) => s.bands.includes(bandFilter))
+    : allSkimmers;
+
+  // Sort: online first, then stale, then listed, then offline; tie-break by spots_24h then callsign
+  const rank = { online: 0, stale: 1, listed: 2, offline: 3 };
+  filtered.sort((a, b) => {
+    const rDiff = (rank[a.status] ?? 9) - (rank[b.status] ?? 9);
+    if (rDiff !== 0) return rDiff;
+    if (b.spots_24h !== a.spots_24h) return b.spots_24h - a.spots_24h;
+    return a.callsign.localeCompare(b.callsign);
+  });
+
+  return jsonResponse(
+    {
+      ok: true,
+      generated_at_utc: new Date(nowSec * 1000).toISOString(),
+      summary: {
+        online: totalOnline,
+        stale: totalStale,
+        listed: totalListed,
+        total: allSkimmers.length,
+      },
+      bands: bandMatrix,
+      skimmers: filtered,
+    },
+    200,
+    { "Cache-Control": "public, max-age=30" }
+  );
+}
+
+/**
+ * POST /api/v1/heartbeat
+ */
+async function handlePostHeartbeat(request, env, nowSec) {
+  const parsed = await readJsonBody(request, MAX_HEARTBEAT_BYTES);
+  if (!parsed.ok) return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+
+  const v = validateHeartbeat(parsed.data);
+  if (!v.ok) return jsonResponse({ ok: false, error: v.error }, 400);
+  const hb = v.value;
+
+  const ipHash = await getClientIpHash(request);
+  const ipRl = await checkRateLimit(
+    env.DB,
+    `hb_ip:${ipHash.slice(0, 24)}`,
+    IP_MAX_HEARTBEATS_PER_MIN,
+    IP_WINDOW_SEC,
+    nowSec
+  );
+  if (!ipRl.allowed) {
+    return jsonResponse({ ok: false, error: "Rate limit exceeded; retry in 60s" }, 429);
+  }
+
+  const existing = await env.DB.prepare(
+    "SELECT token_hash, last_seen_ts FROM skimmers WHERE callsign = ?"
+  )
+    .bind(hb.callsign)
+    .first();
+
+  // Optional soft station-ownership token verification (constant-time SHA-256 compare)
+  let tokenHashToStore = existing?.token_hash || null;
+  if (existing?.token_hash) {
+    if (!hb.token) {
+      return jsonResponse(
+        { ok: false, error: "Station token required to update claimed callsign" },
+        403
+      );
+    }
+    const providedHash = await sha256Hex(hb.token);
+    if (!timingSafeHexEqual(existing.token_hash, providedHash)) {
+      return jsonResponse({ ok: false, error: "Invalid station token" }, 403);
+    }
+  } else if (hb.token) {
+    tokenHashToStore = await sha256Hex(hb.token);
+  }
+
+  // Per-callsign write cooldown (protects D1 write quota against tight loops)
+  if (existing && nowSec - existing.last_seen_ts < HEARTBEAT_COOLDOWN_SEC) {
+    return jsonResponse(
+      {
+        ok: true,
+        callsign: hb.callsign,
+        status: "online",
+        throttled: true,
+        next_allowed_sec: HEARTBEAT_COOLDOWN_SEC - (nowSec - existing.last_seen_ts),
+      },
+      200
+    );
+  }
+
+  const region = classifyRegion(hb.lat, hb.lon);
+  await env.DB.prepare(
+    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, software, rig, antenna, web_url, spots_24h, token_hash, first_seen_ts, last_seen_ts) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(callsign) DO UPDATE SET " +
+      "grid = excluded.grid, lat = excluded.lat, lon = excluded.lon, region = excluded.region, " +
+      "bands_json = excluded.bands_json, dials_json = excluded.dials_json, software = excluded.software, " +
+      "rig = excluded.rig, antenna = excluded.antenna, web_url = excluded.web_url, " +
+      "spots_24h = excluded.spots_24h, token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
+      "last_seen_ts = excluded.last_seen_ts"
+  )
+    .bind(
+      hb.callsign,
+      hb.grid,
+      hb.lat,
+      hb.lon,
+      region,
+      JSON.stringify(hb.bands),
+      JSON.stringify(hb.dials_hz),
+      hb.software,
+      hb.rig,
+      hb.antenna,
+      hb.web_url,
+      hb.spots_24h,
+      tokenHashToStore,
+      nowSec,
+      nowSec
+    )
+    .run();
+
+  logEvent("info", "skimmer_heartbeat", {
+    callsign: hb.callsign,
+    grid: hb.grid,
+    bands: hb.bands,
+    software: hb.software,
+  });
+
+  return jsonResponse({
+    ok: true,
+    callsign: hb.callsign,
+    grid: hb.grid,
+    region,
+    bands: hb.bands,
+    status: "online",
+    claimed: Boolean(tokenHashToStore),
+  });
+}
+
+/**
+ * GET /api/v1/spots
+ */
+async function handleGetSpots(url, env, nowSec) {
+  const band = url.searchParams.get("band")?.trim().toLowerCase() || "";
+  const tier = url.searchParams.get("tier")?.trim().toUpperCase() || "";
+  const submwOnly = url.searchParams.get("submw") === "1";
+  const rawLimit = Number(url.searchParams.get("limit") || 50);
+  const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 50;
+
+  if (band && !VALID_BAND_SET.has(band)) {
+    return jsonResponse({ ok: false, error: "Invalid band filter" }, 400);
+  }
+  if (tier && !["OHFD30", "OHFD60", "OHFD120"].includes(tier)) {
+    return jsonResponse({ ok: false, error: "Invalid tier filter" }, 400);
+  }
+
+  const clauses = [];
+  const binds = [];
+  if (band) {
+    clauses.push("band = ?");
+    binds.push(band);
+  }
+  if (tier) {
+    clauses.push("tier = ?");
+    binds.push(tier);
+  }
+  if (submwOnly) {
+    clauses.push("tx_pwr_dbm IS NOT NULL AND tx_pwr_dbm <= 0");
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+  const spotsRes = await env.DB.prepare(
+    `SELECT id, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw ` +
+      `FROM spots ${where} ORDER BY ts DESC LIMIT ?`
+  )
+    .bind(...binds, limit)
+    .all();
+
+  const spots = (spotsRes.results || []).map((r) => ({
+    id: r.id,
+    ts: r.ts,
+    ts_utc: new Date(r.ts * 1000).toISOString(),
+    tx_call: r.tx_call,
+    tx_ssid: r.tx_ssid,
+    tx_grid: r.tx_grid,
+    tx_pwr_dbm: r.tx_pwr_dbm,
+    tier: r.tier,
+    schema_id: r.schema_id,
+    telemetry: safeJsonObject(r.telemetry_json),
+    rx_call: r.rx_call,
+    rx_grid: r.rx_grid,
+    band: r.band,
+    freq_hz: r.freq_hz,
+    snr_db: r.snr_db,
+    distance_km: r.distance_km,
+    km_per_mw: r.km_per_mw,
+  }));
+
+  // Sub-Milliwatt Club leaderboard (<= 0 dBm, last 30 days, best km/mW per TX+RX+band)
+  const lbRes = await env.DB.prepare(
+    "SELECT tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, rx_call, rx_grid, band, snr_db, distance_km, km_per_mw, ts " +
+      "FROM spots WHERE tx_pwr_dbm IS NOT NULL AND tx_pwr_dbm <= 0 AND km_per_mw IS NOT NULL " +
+      "ORDER BY km_per_mw DESC LIMIT 25"
+  ).all();
+
+  const leaderboard = (lbRes.results || []).map((r) => ({
+    ...r,
+    ts_utc: new Date(r.ts * 1000).toISOString(),
+  }));
+
+  const statsRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS spots_24h, COUNT(DISTINCT tx_call) AS tx_24h, COUNT(DISTINCT rx_call) AS rx_24h " +
+      "FROM spots WHERE ts >= ?"
+  )
+    .bind(nowSec - 86400)
+    .first();
+
+  return jsonResponse(
+    {
+      ok: true,
+      generated_at_utc: new Date(nowSec * 1000).toISOString(),
+      stats_24h: {
+        spots: Number(statsRow?.spots_24h) || 0,
+        unique_tx: Number(statsRow?.tx_24h) || 0,
+        unique_rx: Number(statsRow?.rx_24h) || 0,
+      },
+      spots,
+      submw_leaderboard: leaderboard,
+    },
+    200,
+    { "Cache-Control": "public, max-age=30" }
+  );
+}
+
+/**
+ * POST /api/v1/spot
+ */
+async function handlePostSpot(request, env, nowSec) {
+  const parsed = await readJsonBody(request, MAX_SPOT_BYTES);
+  if (!parsed.ok) return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+
+  const v = validateSpot(parsed.data, nowSec);
+  if (!v.ok) return jsonResponse({ ok: false, error: v.error }, 400);
+  const sp = v.value;
+
+  const ipHash = await getClientIpHash(request);
+  const ipRl = await checkRateLimit(
+    env.DB,
+    `sp_ip:${ipHash.slice(0, 24)}`,
+    IP_MAX_SPOTS_PER_MIN,
+    IP_WINDOW_SEC,
+    nowSec
+  );
+  if (!ipRl.allowed) {
+    return jsonResponse({ ok: false, error: "Spot rate limit exceeded; retry in 60s" }, 429);
+  }
+
+  let distKm = null;
+  let kmPerMw = null;
+  if (sp.tx_grid) {
+    const txPos = gridToLatLon(sp.tx_grid);
+    const rxPos = gridToLatLon(sp.rx_grid);
+    if (txPos && rxPos) {
+      distKm = distanceKm(txPos.lat, txPos.lon, rxPos.lat, rxPos.lon);
+      kmPerMw = computeKmPerMw(distKm, sp.tx_pwr_dbm);
+    }
+  }
+
+  const bucket25 = Math.floor(sp.ts / 25);
+  const dedupeKey = `${sp.tx_call}|${sp.tx_ssid}|${sp.rx_call}|${sp.tier}|${bucket25}`;
+
+  const ins = await env.DB.prepare(
+    "INSERT OR IGNORE INTO spots (dedupe_key, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+    .bind(
+      dedupeKey,
+      sp.ts,
+      sp.tx_call,
+      sp.tx_ssid,
+      sp.tx_grid,
+      sp.tx_pwr_dbm,
+      sp.tier,
+      sp.schema_id,
+      sp.telemetry ? JSON.stringify(sp.telemetry) : null,
+      sp.rx_call,
+      sp.rx_grid,
+      sp.band,
+      sp.freq_hz,
+      sp.snr_db,
+      distKm,
+      kmPerMw
+    )
+    .run();
+
+  const deduped = (ins.meta?.changes ?? 0) === 0;
+  if (!deduped) {
+    logEvent("info", "spot_ingested", {
+      tx_call: sp.tx_call,
+      rx_call: sp.rx_call,
+      band: sp.band,
+      tier: sp.tier,
+      snr_db: sp.snr_db,
+      distance_km: distKm,
+    });
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      deduped,
+      band: sp.band,
+      distance_km: distKm,
+      km_per_mw: kmPerMw,
+    },
+    deduped ? 200 : 201
+  );
+}
+
+/**
+ * Add security headers to static HTML/asset responses served via env.ASSETS.
+ */
+function withSecurityHeaders(response, pathname) {
+  const headers = new Headers(response.headers);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("X-Frame-Options", "SAMEORIGIN");
+  if ((headers.get("Content-Type") || "").includes("text/html")) {
+    const scriptSrc = pathname.startsWith("/tx")
+      ? "'self' 'unsafe-inline' 'wasm-unsafe-eval'"
+      : "'self' 'unsafe-inline'";
+    headers.set(
+      "Content-Security-Policy",
+      `default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
+    );
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const primaryHost = env.PRIMARY_HOST || "ohfd.org";
+
+    // Canonicalize www.ohfd.org -> ohfd.org
+    if (url.hostname === `www.${primaryHost}`) {
+      url.hostname = primaryHost;
+      return Response.redirect(url.toString(), 301);
+    }
+
+    if (request.method === "OPTIONS" && url.pathname.startsWith("/api/")) {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    try {
+      if (url.pathname === "/api/v1/health" && request.method === "GET") {
+        return jsonResponse({
+          ok: true,
+          service: primaryHost,
+          ts_utc: new Date(nowSec * 1000).toISOString(),
+        });
+      }
+
+      if (url.pathname === "/api/v1/bands" && request.method === "GET") {
+        return jsonResponse(
+          { ok: true, bands: OHFD_BANDS },
+          200,
+          { "Cache-Control": "public, max-age=3600" }
+        );
+      }
+
+      if (url.pathname === "/api/v1/skimmers" && request.method === "GET") {
+        return await handleGetSkimmers(url, env, nowSec);
+      }
+
+      if (url.pathname === "/api/v1/heartbeat" && request.method === "POST") {
+        return await handlePostHeartbeat(request, env, nowSec);
+      }
+
+      if (url.pathname === "/api/v1/spots" && request.method === "GET") {
+        return await handleGetSpots(url, env, nowSec);
+      }
+
+      if (url.pathname === "/api/v1/spot" && request.method === "POST") {
+        return await handlePostSpot(request, env, nowSec);
+      }
+
+      if (url.pathname.startsWith("/api/")) {
+        return jsonResponse({ ok: false, error: "Not found" }, 404);
+      }
+
+      // Redirect /tx -> /tx/ so relative wasm/js paths resolve cleanly
+      if (url.pathname === "/tx") {
+        url.pathname = "/tx/";
+        return Response.redirect(url.toString(), 301);
+      }
+
+      // Serve SPA views (/spots, /start) from root index.html while preserving clean URLs
+      let assetReq = request;
+      if (url.pathname === "/spots" || url.pathname === "/spots/" || url.pathname === "/start" || url.pathname === "/start/") {
+        const indexUrl = new URL("/", url.origin);
+        assetReq = new Request(indexUrl.toString(), { method: request.method, headers: request.headers });
+      }
+
+      if (env.ASSETS) {
+        const assetResp = await env.ASSETS.fetch(assetReq);
+        return withSecurityHeaders(assetResp, url.pathname);
+      }
+
+      return jsonResponse({ ok: false, error: "Static assets binding unavailable" }, 500);
+    } catch (err) {
+      logEvent("error", "unhandled_exception", {
+        path: url.pathname,
+        method: request.method,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return jsonResponse({ ok: false, error: "Internal server error" }, 500);
+    }
+  },
+
+  /**
+   * Daily Cron Trigger: prune expired spots, stale rate-limit windows, and long-dead skimmers.
+   */
+  async scheduled(_controller, env) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const retentionDays = Math.max(1, Number(env.SPOT_RETENTION_DAYS || 30));
+    const spotCutoff = nowSec - retentionDays * 86400;
+    const skimmerCutoff = nowSec - 30 * 86400;
+    const rlCutoff = nowSec - 3600;
+
+    const r1 = await env.DB.prepare("DELETE FROM spots WHERE ts < ?").bind(spotCutoff).run();
+    const r2 = await env.DB.prepare("DELETE FROM skimmers WHERE last_seen_ts < ?").bind(skimmerCutoff).run();
+    const r3 = await env.DB.prepare("DELETE FROM rate_limits WHERE window_ts < ?").bind(rlCutoff).run();
+
+    logEvent("info", "cron_prune_complete", {
+      spots_deleted: r1.meta?.changes ?? 0,
+      skimmers_deleted: r2.meta?.changes ?? 0,
+      rate_limits_deleted: r3.meta?.changes ?? 0,
+    });
+  },
+};
