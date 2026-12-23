@@ -225,16 +225,20 @@
       font-size: 0.78rem;
     }
     .site-nav {
-      display: flex;
-      flex-wrap: wrap;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
       align-items: center;
-      justify-content: space-between;
       gap: 0.75rem;
       padding: 0.7rem 1.5rem;
-      background: #080d13;
+      background: rgba(8, 13, 19, 0.94);
+      backdrop-filter: blur(8px);
       border-bottom: 1px solid var(--border);
     }
     .site-brand {
+      justify-self: start;
       display: flex;
       align-items: center;
       gap: 0.5rem;
@@ -244,25 +248,27 @@
       font-size: 1rem;
       letter-spacing: 0.02em;
     }
-    .site-brand span {
+    .site-brand .pill {
       font-family: var(--mono);
       font-size: 0.72rem;
       color: var(--accent);
       background: #122335;
       border: 1px solid #2b4560;
-      padding: 0.1rem 0.4rem;
+      padding: 0.1rem 0.45rem;
       border-radius: 4px;
     }
     .nav-links {
+      justify-self: center;
       display: flex;
       flex-wrap: wrap;
+      align-items: center;
       gap: 0.35rem;
     }
     .nav-links a {
       text-decoration: none;
       color: var(--muted);
-      font-size: 0.85rem;
-      padding: 0.35rem 0.7rem;
+      font-size: 0.86rem;
+      padding: 0.35rem 0.72rem;
       border-radius: 6px;
       border: 1px solid transparent;
     }
@@ -272,16 +278,46 @@
       background: #122335;
       border-color: #2b4560;
     }
+    .live-summary {
+      justify-self: end;
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .live-summary .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 0;
+      flex-shrink: 0;
+    }
+    .live-summary .dot.online { background: var(--ok); box-shadow: 0 0 8px rgba(52, 211, 153, 0.7); }
+    .live-summary .dot.listed { background: #60a5fa; }
+    @media (max-width: 900px) {
+      .site-nav {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+      }
+    }
   </style>
 </head>
 <body>
   <nav class="site-nav" aria-label="Primary">
-    <a class="site-brand" href="/">OHFD.ORG <span>LIVE</span></a>
+    <a class="site-brand" href="/">OHFD.ORG <span class="pill">LIVE</span></a>
     <div class="nav-links">
       <a href="/">Skimmer Directory</a>
       <a href="/tx/" class="active">TX Generator (WASM)</a>
       <a href="/spots">Live Spots &amp; Sub-mW</a>
       <a href="/start">Quickstart &amp; Dials</a>
+    </div>
+    <div class="live-summary" id="nav-summary" title="Live skimmer status">
+      <span class="dot listed"></span><span>Loading...</span>
     </div>
   </nav>
   <header>
@@ -818,6 +854,21 @@
       .catch((err) => {
         setStatus(`Failed to load ohfd_encode.wasm: ${err.message} (serve over HTTP, not file://)`, "err");
       });
+
+    // Keep the top-right live skimmer summary in sync with the main site
+    fetch("/api/v1/skimmers")
+      .then((r) => r.json())
+      .then((data) => {
+        const navSum = document.getElementById("nav-summary");
+        if (!navSum || !data?.summary) return;
+        const { online, stale, listed } = data.summary;
+        const dot = document.createElement("span");
+        dot.className = `dot ${online > 0 ? "online" : "listed"}`;
+        const txt = document.createElement("span");
+        txt.textContent = `${online} online · ${listed} listed${stale ? ` · ${stale} stale` : ""}`;
+        navSum.replaceChildren(dot, txt);
+      })
+      .catch(() => {});
   </script>
 </body>
 </html>

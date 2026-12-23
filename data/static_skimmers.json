@@ -11,7 +11,7 @@
   },
   {
     "callsign": "OK1HRA",
-    "grid": "JO70",
+    "grid": "JO60",
     "bands": ["20m", "30m", "40m"],
     "software": "IonoSpotter",
     "rig": "Broadband SDR (Czechia)",

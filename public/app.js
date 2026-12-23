@@ -1,7 +1,9 @@
 /**
  * OHFD.ORG frontend controller — QRSS-Plus Skimmer Directory,
- * pure-SVG World Map, Live Telemetry Feed & Sub-Milliwatt Club Leaderboard.
+ * pure-SVG World Map (Natural Earth 110m), Live Telemetry Feed & Sub-Milliwatt Club Leaderboard.
  */
+
+import { WORLD_LAND_D } from "./world-land.js";
 
 const state = {
   route: "directory",
@@ -11,35 +13,6 @@ const state = {
   spotsData: null,
   bands: [],
 };
-
-// Lightweight equirectangular continent silhouettes (lon/lat pairs) for zero-dependency world map
-const CONTINENTS = [
-  // North America
-  [[-168,66],[-162,70],[-140,70],[-125,70],[-105,69],[-85,68],[-75,62],[-64,60],[-56,52],[-60,46],[-67,45],[-70,41],[-76,35],[-81,30],[-80,25],[-83,29],[-90,29],[-97,26],[-97,20],[-87,21],[-83,10],[-78,8],[-84,9],[-92,15],[-105,20],[-110,24],[-117,32],[-124,40],[-125,49],[-135,58],[-150,60],[-164,55],[-166,60]],
-  // Greenland
-  [[-44,60],[-52,65],[-58,75],[-40,82],[-18,81],[-20,70],[-35,65]],
-  // South America
-  [[-80,10],[-72,11],[-62,10],[-50,0],[-35,-6],[-38,-14],[-42,-23],[-52,-33],[-65,-42],[-68,-54],[-74,-52],[-73,-38],[-70,-18],[-81,-5]],
-  // Europe
-  [[-10,36],[-9,43],[-2,43],[-4,48],[2,51],[8,54],[6,60],[14,68],[28,71],[42,67],[50,55],[40,46],[29,41],[24,37],[16,38],[12,44],[5,43],[-5,36]],
-  // UK & Ireland
-  [[-6,50],[2,51],[0,56],[-5,58],[-8,54]],
-  // Africa
-  [[-17,15],[-13,28],[-5,36],[10,37],[25,32],[33,31],[43,12],[51,11],[41,-2],[40,-15],[33,-26],[20,-35],[15,-26],[12,-6],[9,4],[-8,5],[-17,14]],
-  // Madagascar
-  [[44,-25],[47,-25],[50,-14],[47,-13],[44,-20]],
-  // Asia
-  [[29,41],[42,46],[52,55],[60,68],[85,73],[115,74],[145,71],[175,66],[165,58],[155,51],[140,45],[130,35],[122,30],[115,22],[108,16],[103,2],[99,14],[90,22],[80,8],[72,20],[62,25],[50,30],[36,36]],
-  // Japan
-  [[130,31],[135,34],[141,38],[145,44],[140,42],[136,36],[131,33]],
-  // Indonesia / Borneo / New Guinea
-  [[95,5],[105,-6],[115,-8],[120,-6],[116,4],[108,2]],
-  [[131,-2],[141,-3],[150,-10],[142,-9],[134,-5]],
-  // Australia
-  [[114,-22],[122,-17],[131,-12],[136,-12],[143,-11],[149,-20],[153,-28],[150,-37],[140,-38],[131,-32],[122,-34],[115,-34],[113,-26]],
-  // New Zealand
-  [[167,-46],[172,-43],[178,-37],[174,-35],[172,-41],[166,-45]],
-];
 
 function lonToX(lon) { return ((lon + 180) / 360) * 1000; }
 function latToY(lat) { return ((90 - lat) / 180) * 500; }
@@ -165,13 +138,15 @@ function renderWorldMap(skimmers) {
     stroke: "#1d3147", "stroke-width": 1, "stroke-dasharray": "4 4",
   }));
 
-  // Continents
-  const landG = svgEl("g", { fill: "#172536", stroke: "#283c54", "stroke-width": 1 });
-  for (const poly of CONTINENTS) {
-    const pts = poly.map(([lon, lat]) => `${lonToX(lon).toFixed(1)},${latToY(lat).toFixed(1)}`).join(" ");
-    landG.appendChild(svgEl("polygon", { points: pts }));
-  }
-  svg.appendChild(landG);
+  // Continents & islands (Natural Earth 110m accurate vector coastlines)
+  svg.appendChild(svgEl("path", {
+    d: WORLD_LAND_D,
+    fill: "#19293b",
+    stroke: "#344f6c",
+    "stroke-width": 0.75,
+    "stroke-linejoin": "round",
+    "fill-rule": "evenodd",
+  }));
 
   // Skimmer markers
   const colorByStatus = {

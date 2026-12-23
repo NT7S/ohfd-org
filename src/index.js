@@ -591,7 +591,7 @@ function inferContentType(pathname) {
  */
 function withSecurityHeaders(response, pathname) {
   const headers = new Headers(response.headers);
-  const existingCt = (headers.get("Content-Type") || "").trim().toLowerCase();
+  const existingCt = (headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
   if (
     response.status >= 200 &&
     response.status < 300 &&
@@ -605,7 +605,7 @@ function withSecurityHeaders(response, pathname) {
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   headers.set("X-Frame-Options", "SAMEORIGIN");
-  if ((headers.get("Content-Type") || "").includes("text/html")) {
+  if ((headers.get("Content-Type") || "").toLowerCase().includes("text/html")) {
     const scriptSrc = pathname.startsWith("/tx")
       ? "'self' 'unsafe-inline' 'wasm-unsafe-eval'"
       : "'self' 'unsafe-inline'";
