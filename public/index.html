@@ -102,20 +102,38 @@
       <div class="card">
         <div class="card-header">
           <h2>Add Your Skimmer to OHFD.ORG</h2>
-          <a class="btn tiny" href="/start" data-route="start">Full 10-Minute Guide &rarr;</a>
+          <a class="btn tiny primary" href="/start" data-route="start">Full 10-Minute Guide &rarr;</a>
         </div>
         <div class="grid-2">
           <div>
-            <h3>Option A &mdash; Automatic Live Heartbeat (<code>ohfd-decode</code>)</h3>
-            <p class="small muted">Send a lightweight 10-minute heartbeat (no account or API key needed) and appear with a live green badge automatically:</p>
-            <pre class="code-block">ohfd-decode --rate 12000 --dial 14.085M \
+            <h3>Option A &mdash; Automatic Live Heartbeat (<code>ohfd-decode</code> / <code>open-hf-2800</code>)</h3>
+            <p class="small muted">Run the standalone <code>ohfd-decode</code> binary (included in <a href="https://github.com/NT7S/open-hf-2800/releases" target="_blank" rel="noopener">open-hf-2800 releases</a>) on your Raspberry Pi, Linux box, or SDR host and pipe mono USB audio into it from <code>kiwirecorder.py</code>, <code>rtl_fm</code>, or KA9Q-radio (<code>--udp ... --rtp</code>). Set <code>--dial</code> to the band&rsquo;s <strong>USB dial frequency</strong> (e.g. <code>14.085M</code> &mdash; OHFD sits at +2.6 kHz), <code>--rate</code> to match your audio stream (default <code>12000</code>), and <code>--rx-call</code> / <code>--rx-grid</code> to your real callsign and 4- or 6-char Maidenhead grid (no account or API key needed):</p>
+            <pre class="code-block">kiwirecorder.py -s localhost -p 8073 \
+  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
+ohfd-decode --rate 12000 --format s16le --dial 14.085M \
   --rx-call YOURCALL --rx-grid CN85kc \
   --rig "KiwiSDR" --antenna "EFHW" \
   --pskreporter --directory-url https://ohfd.org</pre>
+            <p class="small muted" style="margin-top:0.55rem;"><strong>Using a shack transceiver?</strong> In <code>ohf-gui</code> (Setup &rarr; <em>iGate / Fan-Out</em>) or <code>ohf-tui</code> (<code>/igate directory on</code>), enable <strong>OHFD Directory (ohfd.org)</strong> and restart the modem &mdash; it automatically reports online only while tuned to a canonical OHFD Narrow frequency.</p>
           </div>
           <div>
-            <h3>Option B &mdash; Static Directory Listing (IonoSpotter / WebSDR)</h3>
-            <p class="small muted">Running <a href="https://github.com/ok1hra/ionospotter" target="_blank" rel="noopener">IonoSpotter</a>, a public KiwiSDR, or OpenWebRX+? Open a 10-line PR adding your station to <code>data/static_skimmers.json</code> on <a href="https://github.com/NT7S/ohfd-org" target="_blank" rel="noopener">github.com/NT7S/ohfd-org</a>, or post a heartbeat to <code>POST https://ohfd.org/api/v1/heartbeat</code>.</p>
+            <h3>Option B &mdash; Static Directory Listing (IonoSpotter / WebSDR / OpenWebRX+)</h3>
+            <p class="small muted">Running <a href="https://github.com/ok1hra/ionospotter" target="_blank" rel="noopener">IonoSpotter</a>, a public KiwiSDR, or OpenWebRX+ without <code>ohfd-decode</code>? Append one JSON object with your <code>callsign</code>, <code>grid</code>, monitored <code>bands</code>, <code>software</code>, <code>rig</code>, <code>antenna</code>, optional <code>https://</code> <code>web_url</code>, and <code>notes</code> to <code>data/static_skimmers.json</code> and open a PR (the repo pre-fills a checklist template and CI validates your JSON automatically):</p>
+            <pre class="code-block">{
+  "callsign": "YOURCALL",
+  "grid": "CN85kc",
+  "bands": ["40m", "30m", "20m"],
+  "software": "IonoSpotter",
+  "rig": "Broadband SDR",
+  "antenna": "EFHW 40-10m",
+  "web_url": "https://your-station.example/",
+  "notes": "24/7 OHFD skimmer"
+}</pre>
+            <p class="small muted" style="margin-top:0.55rem;">
+              <a class="btn tiny" href="https://github.com/NT7S/ohfd-org/edit/main/data/static_skimmers.json" target="_blank" rel="noopener">Edit static_skimmers.json on GitHub &rarr;</a>
+              <a class="btn tiny" href="/start#static-pr-guide" data-route="start" data-hash="static-pr-guide">PR &amp; Field Reference</a>
+            </p>
+            <p class="small muted" style="margin-top:0.45rem;">Custom decoders can also <code>POST</code> JSON every 10 minutes to <code>https://ohfd.org/api/v1/heartbeat</code> to show up with a live green badge automatically without a PR.</p>
           </div>
         </div>
       </div>
@@ -191,6 +209,209 @@
         </div>
       </div>
 
+      <div class="card">
+        <div class="card-header">
+          <h2>Step 1 &mdash; Get <code>ohfd-decode</code> (or Desktop App)</h2>
+          <a class="btn tiny primary" href="https://github.com/NT7S/open-hf-2800/releases" target="_blank" rel="noopener">Download open-hf-2800 Releases &rarr;</a>
+        </div>
+        <div class="grid-2">
+          <div>
+            <h3>Headless SDR Host (Pi / Linux / macOS / Windows)</h3>
+            <p class="small muted"><code>ohfd-decode</code> is a standalone native Rust CLI with zero soundcard, ALSA, serial, or GUI dependencies. Grab the prebuilt binary from the latest <a href="https://github.com/NT7S/open-hf-2800/releases" target="_blank" rel="noopener">open-hf-2800 release</a> (bundled in the Linux <code>.tar.gz</code> / <code>.deb</code> / <code>.AppImage</code>, Arch <code>.pkg.tar.zst</code>, macOS <code>.dmg</code> / <code>.tar.gz</code>, and Windows <code>.zip</code> / installer), or compile from source:</p>
+            <pre class="code-block">git clone https://github.com/NT7S/open-hf-2800.git
+cd open-hf-2800/native &amp;&amp; cargo build --release --locked -p ohf-decode
+# Quick offline check with a .wav from ohfd.org/tx/:
+./target/release/ohfd-decode --wav YOURCALL_ohfd30_12000hz.wav --pretty</pre>
+          </div>
+          <div>
+            <h3>Shack Transceiver (<code>ohf-gui</code> / <code>ohf-tui</code> / <code>ohf-modemd</code>)</h3>
+            <p class="small muted">Already running <code>open-hf-2800</code> on a rig with CAT control? Enable <strong>OHFD Directory (ohfd.org)</strong> under <em>Setup &rarr; iGate / Fan-Out</em> in <code>ohf-gui</code> (or run <code>/igate directory on</code> in <code>ohf-tui</code>), then restart the modem &mdash; or pass <code>--directory-url https://ohfd.org</code> directly to <code>ohf-modemd</code>.</p>
+            <p class="small muted" style="margin-top:0.5rem;"><strong>Narrow-frequency guard:</strong> Heartbeats are sent <em>only</em> while Deep-SNR OHFD RX is enabled and your CAT dial is within &plusmn;200 Hz of a canonical OHFD Narrow calling frequency above. Tuning to Wide, FT8, or SSB automatically pauses directory presence.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Step 2 &mdash; 10-Minute Headless Skimmer Recipes</h2>
+          <span class="small muted">Run directly on your SDR host / Raspberry Pi &mdash; pipe raw PCM on stdin or listen via UDP/RTP</span>
+        </div>
+        <div class="grid-2">
+          <div>
+            <h3>KiwiSDR Local Pipe (<code>kiwirecorder.py</code>)</h3>
+            <p class="small muted">Streams a 2300&ndash;2900 Hz USB slice at 12 kHz (<code>--raw</code> skips the 44-byte WAV header) into <code>ohfd-decode</code>:</p>
+            <pre class="code-block">kiwirecorder.py -s localhost -p 8073 \
+  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
+ohfd-decode --rate 12000 --format s16le --dial 14.085M \
+  --rx-call YOURCALL --rx-grid CN85kc \
+  --rig "KiwiSDR" --antenna "EFHW" \
+  --pskreporter --directory-url https://ohfd.org --pretty</pre>
+
+            <h3 style="margin-top:0.95rem;">KA9Q-radio (<code>radiod</code>) Multicast RTP</h3>
+            <p class="small muted">Joins IPv4 multicast natively, strips RFC 3550 RTP headers, locks to the audio SSRC (or filter with <code>--rtp-ssrc 0x...</code>), and defaults to <code>s16be</code> (L16). Run one process per band:</p>
+            <pre class="code-block">ohfd-decode --udp 239.1.2.3:5004 --rtp --rate 12000 \
+  --dial 14.085M --rx-call YOURCALL --rx-grid CN85kc \
+  --rig "RX888 MkII" --antenna "Active Loop" \
+  --pskreporter --sondehub --directory-url https://ohfd.org \
+  --log-dir /var/lib/ohfd/logs</pre>
+          </div>
+          <div>
+            <h3>RTL-SDR v4 Direct (<code>rtl_fm</code>)</h3>
+            <pre class="code-block">rtl_fm -M usb -f 14085000 -s 12000 -p 0 - | \
+ohfd-decode --rate 12000 --format s16le --dial 14.085M \
+  --rx-call YOURCALL --rx-grid CN85kc \
+  --rig "RTL-SDR v4" --antenna "Dipole" \
+  --pskreporter --directory-url https://ohfd.org --pretty</pre>
+
+            <h3 style="margin-top:0.95rem;">GQRX / SDR++ UDP Audio (48 kHz <code>s16le</code>)</h3>
+            <pre class="code-block">ohfd-decode --udp 127.0.0.1:7355 --rate 48000 --format s16le \
+  --dial 14.085M --rx-call YOURCALL --rx-grid CN85kc \
+  --pskreporter --directory-url https://ohfd.org --pretty</pre>
+
+            <h3 style="margin-top:0.95rem;">24/7 <code>systemd</code> Tip (Secrets via Environment)</h3>
+            <p class="small muted">Keep optional secrets out of command lines and process lists by loading them from a <code>0600</code> env file:</p>
+            <pre class="code-block"># /etc/ohfd/skimmer.env (chmod 600)
+OHF_DIRECTORY_TOKEN=your-random-station-claim-token
+OHF_APRS_PASSCODE=12345  # only needed if you also pass --aprs</pre>
+          </div>
+        </div>
+
+        <h3 style="margin-top:1.1rem;">Key Parameters &amp; Environment Variables</h3>
+        <div class="table-scroll">
+          <table class="compact-table">
+            <thead>
+              <tr>
+                <th>Flag / Env Var</th>
+                <th>Default / Format</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">--dial &lt;FREQ&gt;</td>
+                <td class="mono">14.085M / 14085k / Hz</td>
+                <td><strong>USB dial frequency</strong> (not the +2.6 kHz RF center). Required for <code>--pskreporter</code> and <code>--directory-url</code>; must match a canonical OHFD band from the table above.</td>
+              </tr>
+              <tr>
+                <td class="mono">--rate / --format</td>
+                <td class="mono">12000 / s16le</td>
+                <td>Input PCM sample rate (<code>8000&ndash;384000</code> Hz) and format (<code>s16le</code>, <code>s16be</code> auto-selected by <code>--rtp</code>, <code>f32le</code>, or <code>cf32</code> at 800 Hz).</td>
+              </tr>
+              <tr>
+                <td class="mono">--rx-call / --rx-grid</td>
+                <td class="mono">CALL / 4 or 6 char</td>
+                <td>Your amateur callsign and Maidenhead locator (e.g. <code>CN85kc</code> or <code>JO60</code>). Placeholder <code>N0CALL</code> is rejected.</td>
+              </tr>
+              <tr>
+                <td class="mono">--center-hz / --tiers</td>
+                <td class="mono">2600 / 30,60,120</td>
+                <td>Audio center frequency inside USB passband and comma-separated OHFD tiers to decode. Defaults cover all three tiers automatically.</td>
+              </tr>
+              <tr>
+                <td class="mono">--directory-url</td>
+                <td class="mono">https://ohfd.org</td>
+                <td>Opt-in. Sends a 10-minute presence heartbeat plus decoded OHFD spots/telemetry. Add <code>--directory-web-url https://...</code> to link your WebSDR/station page, or <code>--directory-no-spots</code> for presence only.</td>
+              </tr>
+              <tr>
+                <td class="mono">OHF_DIRECTORY_TOKEN</td>
+                <td class="mono">env var (optional)</td>
+                <td>Optional secret string hashed server-side (SHA-256) to lock your callsign against overwrites by other hosts. Never pass on the CLI.</td>
+              </tr>
+              <tr>
+                <td class="mono">--pskreporter / --aprs / --sondehub</td>
+                <td class="mono">off by default</td>
+                <td>Independent opt-in spot/telemetry fan-outs. <code>--aprs</code> requires <code>OHF_APRS_PASSCODE</code> in the environment.</td>
+              </tr>
+              <tr>
+                <td class="mono">--log-dir / --pretty / --quiet</td>
+                <td class="mono">stdout JSONL</td>
+                <td>Writes daily UTC JSONL files into <code>--log-dir</code>; <code>--pretty</code> prints readable lines to stderr; <code>--quiet</code> suppresses stdout JSONL.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="static-pr-guide">
+        <div class="card-header">
+          <h2>Step 3 &mdash; Add a Static Directory Listing via GitHub PR</h2>
+          <a class="btn tiny primary" href="https://github.com/NT7S/ohfd-org/edit/main/data/static_skimmers.json" target="_blank" rel="noopener">Open static_skimmers.json Editor &rarr;</a>
+        </div>
+        <p class="small muted">Use this if you run <strong>IonoSpotter</strong>, a public <strong>KiwiSDR</strong>, <strong>OpenWebRX+</strong>, or another always-on OHFD monitor that does not send live heartbeats. Static entries appear with a blue <code>LISTED</code> badge (and if the same callsign later sends live heartbeats, the green <code>ONLINE</code> badge automatically takes over).</p>
+        <div class="grid-2" style="margin-top:0.75rem;">
+          <div>
+            <h3>1. JSON Object to Append</h3>
+            <p class="small muted">Add one entry inside the top-level JSON array in <code>data/static_skimmers.json</code> (remember a comma after the previous closing <code>}</code>, and no trailing comma after yours):</p>
+            <pre class="code-block">{
+  "callsign": "YOURCALL",
+  "grid": "CN85kc",
+  "bands": ["40m", "30m", "20m"],
+  "software": "IonoSpotter",
+  "rig": "Broadband SDR (City, State/Country)",
+  "antenna": "EFHW 40-10m",
+  "web_url": "https://your-station.example/",
+  "notes": "24/7 OHFD30/60/120 skimmer"
+}</pre>
+            <h3 style="margin-top:0.9rem;">2. Submit the PR (Web UI or Git CLI)</h3>
+            <ol class="guide-steps small muted">
+              <li><strong>Fastest (Browser):</strong> Click <a href="https://github.com/NT7S/ohfd-org/edit/main/data/static_skimmers.json" target="_blank" rel="noopener">Edit <code>data/static_skimmers.json</code></a> on GitHub, append your object, click <em>Commit changes&hellip; &rarr; Create a new branch &rarr; Propose changes</em>, and fill out the pre-populated PR checklist.</li>
+              <li><strong>Power User (Git CLI):</strong> Fork &amp; clone <code>NT7S/ohfd-org</code>, edit <code>data/static_skimmers.json</code>, verify locally with <code>node --test test/worker.test.mjs</code>, push a branch, and open a PR (GitHub CI automatically validates your callsign, grid, bands, and <code>https://</code> URL).</li>
+            </ol>
+          </div>
+          <div>
+            <h3>Field Reference &amp; CI Validation Rules</h3>
+            <div class="table-scroll">
+              <table class="compact-table">
+                <thead>
+                  <tr>
+                    <th>Field</th>
+                    <th>Required</th>
+                    <th>Allowed Values</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td class="mono">callsign</td>
+                    <td>Yes</td>
+                    <td>Real amateur callsign (3&ndash;16 chars, optional <code>-SSID</code> or <code>/portable</code>; no placeholders or duplicates).</td>
+                  </tr>
+                  <tr>
+                    <td class="mono">grid</td>
+                    <td>Yes</td>
+                    <td>4- or 6-character Maidenhead locator (e.g. <code>JO60</code>, <code>CN85kc</code>).</td>
+                  </tr>
+                  <tr>
+                    <td class="mono">bands</td>
+                    <td>Yes</td>
+                    <td>Non-empty array from <code>160m</code>, <code>80m</code>, <code>60m</code>, <code>40m</code>, <code>30m</code>, <code>20m</code>, <code>17m</code>, <code>15m</code>, <code>12m</code>, <code>10m</code>, <code>6m</code>, <code>4m</code>.</td>
+                  </tr>
+                  <tr>
+                    <td class="mono">software</td>
+                    <td>Yes</td>
+                    <td>Decoder/receiver stack (e.g. <code>IonoSpotter</code>, <code>OpenWebRX+</code>, <code>KiwiSDR + ohfd-decode</code>).</td>
+                  </tr>
+                  <tr>
+                    <td class="mono">rig / antenna</td>
+                    <td>Recommended</td>
+                    <td>Short receiver &amp; antenna descriptions (&le; 80 chars each).</td>
+                  </tr>
+                  <tr>
+                    <td class="mono">web_url</td>
+                    <td>Optional</td>
+                    <td>Public <code>https://</code> URL (<code>http://</code> and local hostnames are rejected by CI).</td>
+                  </tr>
+                  <tr>
+                    <td class="mono">notes</td>
+                    <td>Optional</td>
+                    <td>Short location, schedule, or receiver notes.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <h2>Transmit OHFD in 3 Ways</h2>
@@ -199,38 +420,16 @@
           <h3>2. Arduino + Si5351 (<code>Etherkit JTEncode v1.6.0</code>)</h3>
           <p class="small muted">Fits on an Arduino UNO, Nano, or ATtiny3226 (~126 B stack, ~810 B PROGMEM). Install <strong>Etherkit JTEncode</strong> v1.6.0+ and open <code>OHFD_Beacon_Si5351.ino</code>.</p>
           <p><a class="btn tiny" href="https://github.com/etherkit/JTEncode/releases/tag/v1.6.0" target="_blank" rel="noopener">JTEncode v1.6.0 Release</a></p>
-          <h3>3. Sundial &mdash; Clockless Solar Supercap Beacon</h3>
+          <h3>3. Sundial &mdash; Clockless Solar Supercap MEPT</h3>
           <p class="small muted">ATtiny3226 + Si5351A + 25 MHz TCXO + solar cell + supercapacitor + optional BME280 weather sensor in a PETG enclosure. Wakes at dawn with no GPS or RTC and posts straight to <code>aprs.fi</code>.</p>
           <p><a class="btn tiny" href="https://github.com/NT7S/open-hf-2800" target="_blank" rel="noopener">open-hf-2800 Project</a></p>
         </div>
 
         <div class="card">
-          <h2>10-Minute Skimmer Recipes</h2>
-          <h3>KiwiSDR Local Pipe</h3>
-          <pre class="code-block">kiwirecorder.py -s localhost -p 8073 \
-  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
-ohfd-decode --rate 12000 --format s16le --dial 14.085M \
-  --rx-call YOURCALL --rx-grid CN85kc --pskreporter --pretty</pre>
-          <h3 style="margin-top:0.9rem;">KA9Q-radio (<code>radiod</code>) Multicast RTP</h3>
-          <pre class="code-block">ohfd-decode --udp 239.1.2.3:5004 --rtp --rate 12000 \
-  --dial 14.085M --rx-call YOURCALL --rx-grid CN85kc \
-  --rig "RX888 MkII" --pskreporter --sondehub</pre>
-          <h3 style="margin-top:0.9rem;">RTL-SDR v4 Direct</h3>
-          <pre class="code-block">rtl_fm -M usb -f 14085000 -s 12000 -p 0 - | \
-ohfd-decode --rate 12000 --format s16le --dial 14.085M \
-  --rx-call YOURCALL --rx-grid CN85kc --pskreporter</pre>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
           <h2>Public Directory API (JSON)</h2>
-          <span class="mono small muted">https://ohfd.org/api/v1/*</span>
-        </div>
-        <div class="grid-2">
-          <div>
-            <h3><code>POST /api/v1/heartbeat</code></h3>
-            <pre class="code-block">{
+          <p class="small muted">Base URL: <code>https://ohfd.org/api/v1/*</code> &mdash; no API key required. Rate-limited per callsign (1 heartbeat / 4 min) and per IP.</p>
+          <h3><code>POST /api/v1/heartbeat</code></h3>
+          <pre class="code-block">{
   "callsign": "NT7S",
   "grid": "CN85kc",
   "bands": ["20m", "30m", "40m"],
@@ -240,17 +439,14 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
   "web_url": "https://ohfd.org",
   "spots_24h": 12
 }</pre>
-          </div>
-          <div>
-            <h3><code>POST /api/v1/spot</code></h3>
-            <pre class="code-block">{
+          <h3 style="margin-top:0.9rem;"><code>POST /api/v1/spot</code></h3>
+          <pre class="code-block">{
   "tx_call": "NT7S", "tx_ssid": 2, "tx_grid": "CN85kc",
   "tx_pwr_dbm": -10, "tier": "OHFD30", "schema_id": 2,
   "telemetry": { "voltage_v": 4.8, "temp_c": 19, "pressure_hpa": 1016 },
   "rx_call": "OK1HRA", "rx_grid": "JO60",
   "freq_hz": 14087600, "snr_db": -18.4
 }</pre>
-          </div>
         </div>
       </div>
     </section>

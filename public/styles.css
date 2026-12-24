@@ -389,6 +389,20 @@ th {
 
 tr:hover td { background: rgba(56, 189, 248, 0.04); }
 
+.compact-table th, .compact-table td {
+  padding: 0.42rem 0.55rem;
+  font-size: 0.8rem;
+  vertical-align: top;
+}
+
+.guide-steps {
+  margin: 0.35rem 0 0;
+  padding-left: 1.25rem;
+}
+.guide-steps li {
+  margin-bottom: 0.45rem;
+}
+
 .status-badge {
   display: inline-flex;
   align-items: center;

@@ -80,12 +80,13 @@ function routeFromPath(pathname) {
   return "directory";
 }
 
-function setRoute(route, pushState = false) {
+function setRoute(route, pushState = false, hashId = "") {
   state.route = route;
   if (pushState) {
     const path = route === "directory" ? "/" : `/${route}`;
-    if (window.location.pathname !== path) {
-      history.pushState({ route }, "", path);
+    const full = hashId ? `${path}#${hashId}` : path;
+    if (window.location.pathname + window.location.hash !== full) {
+      history.pushState({ route }, "", full);
     }
   }
 
@@ -107,7 +108,13 @@ function setRoute(route, pushState = false) {
     if (!state.spotsData) loadSpots();
   } else {
     titleEl.textContent = "OHFD Quickstart & Calling Frequencies";
-    subEl.textContent = "Get a skimmer on the air in 10 minutes or build a clockless solar HF beacon with Etherkit JTEncode v1.6.0.";
+    subEl.textContent = "Get a skimmer on the air in 10 minutes, submit a static directory PR, or build a clockless solar HF MEPT with Etherkit JTEncode v1.6.0.";
+  }
+
+  if (pushState) {
+    const target = hashId ? document.getElementById(hashId) : null;
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    else window.scrollTo(0, 0);
   }
 }
 
@@ -541,7 +548,7 @@ function init() {
     a.addEventListener("click", (ev) => {
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
-      setRoute(a.dataset.route, true);
+      setRoute(a.dataset.route, true, a.dataset.hash || "");
     });
   }
   window.addEventListener("popstate", () => {

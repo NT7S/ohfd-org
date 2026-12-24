@@ -19,6 +19,8 @@ jobs:
           node --check src/geo.js
           node --check src/validate.js
           node --check public/app.js
+          node --check public/world-land.js
+          node --check public/terminator.js
           node --check public/tx/ohfd-audio.js
       - name: Validate static_skimmers.json
         run: |
@@ -28,12 +30,16 @@ jobs:
               const { validateCallsign, validateWebUrl } = await import("./src/validate.js");
               const list = JSON.parse(fs.readFileSync("data/static_skimmers.json", "utf8"));
               if (!Array.isArray(list) || list.length === 0) throw new Error("static_skimmers.json must be non-empty array");
+              const seen = new Set();
               for (const s of list) {
-                if (!validateCallsign(s.callsign)) throw new Error("Invalid callsign: " + s.callsign);
+                const call = validateCallsign(s.callsign);
+                if (!call) throw new Error("Invalid callsign: " + s.callsign);
+                if (seen.has(call)) throw new Error("Duplicate callsign: " + call);
+                seen.add(call);
                 if (!normalizeGrid(s.grid)) throw new Error("Invalid grid: " + s.grid);
-                if (!Array.isArray(s.bands) || !s.bands.every(b => VALID_BAND_SET.has(b))) throw new Error("Invalid bands for " + s.callsign);
+                if (!Array.isArray(s.bands) || s.bands.length === 0 || !s.bands.every(b => VALID_BAND_SET.has(b))) throw new Error("Invalid bands for " + call);
                 const u = validateWebUrl(s.web_url);
-                if (!u.ok) throw new Error("Invalid web_url for " + s.callsign + ": " + u.error);
+                if (!u.ok) throw new Error("Invalid web_url for " + call + ": " + u.error);
               }
               console.log("Validated", list.length, "static skimmers.");
             });

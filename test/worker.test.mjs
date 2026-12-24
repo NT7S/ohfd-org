@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
-import { classifyRegion, computeKmPerMw, distanceKm, gridToLatLon, normalizeGrid } from "../src/geo.js";
+import { VALID_BAND_SET, classifyRegion, computeKmPerMw, distanceKm, gridToLatLon, normalizeGrid } from "../src/geo.js";
+import { validateCallsign, validateWebUrl } from "../src/validate.js";
 import { buildTerminatorPaths, computeSolarPosition } from "../public/terminator.js";
 import worker from "../src/index.js";
 
@@ -333,4 +334,23 @@ test("terminator: solar subsolar point and SVG night/greyline paths across seaso
   const eqPaths = buildTerminatorPaths(new Date("2026-03-20T18:00:00Z"));
   assert.doesNotMatch(eqPaths.nightPath, /NaN|Infinity/);
   assert.doesNotMatch(eqPaths.linePath, /NaN|Infinity/);
+});
+
+test("static_skimmers.json: every entry has valid callsign, grid, bands, and optional https web_url", () => {
+  const list = JSON.parse(readFileSync(new URL("../data/static_skimmers.json", import.meta.url), "utf8"));
+  assert.ok(Array.isArray(list) && list.length > 0);
+  const seen = new Set();
+  for (const s of list) {
+    const call = validateCallsign(s.callsign);
+    assert.ok(call, `Invalid callsign: ${s.callsign}`);
+    assert.ok(!seen.has(call), `Duplicate callsign: ${call}`);
+    seen.add(call);
+    assert.ok(normalizeGrid(s.grid), `Invalid grid for ${call}: ${s.grid}`);
+    assert.ok(Array.isArray(s.bands) && s.bands.length > 0, `Empty bands for ${call}`);
+    for (const b of s.bands) {
+      assert.ok(VALID_BAND_SET.has(b), `Invalid band for ${call}: ${b}`);
+    }
+    const urlCheck = validateWebUrl(s.web_url);
+    assert.ok(urlCheck.ok, `Invalid web_url for ${call}: ${urlCheck.error}`);
+  }
 });
