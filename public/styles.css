@@ -317,11 +317,11 @@ main {
   overflow: hidden;
 }
 
-#world-map {
+#world-map, #spots-map {
   display: block;
   width: 100%;
   height: auto;
-  max-height: 400px;
+  max-height: 440px;
 }
 
 .map-tooltip {
