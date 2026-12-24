@@ -93,3 +93,33 @@ export function buildTerminatorPaths(date = new Date(), stepDeg = 1) {
     subsolarLon: sunLon,
   };
 }
+
+/**
+ * Returns [lat, lon] coordinate arrays for Leaflet / Web Mercator maps
+ * spanning [-540, +540] longitude so panning across the antimeridian stays seamless.
+ */
+export function buildTerminatorLatLngs(date = new Date(), stepDeg = 2) {
+  const { lat: decDeg, lon: sunLon, decRad } = computeSolarPosition(date);
+  const rawTan = Math.tan(decRad);
+  const tanDec = Math.abs(rawTan) < 1e-4 ? (decRad >= 0 ? 1e-4 : -1e-4) : rawTan;
+  const clampLat = (lat) => Math.max(-85, Math.min(85, lat));
+  const termLat = (lon) => clampLat(Math.atan(-Math.cos((lon - sunLon) * DEG) / tanDec) * RAD);
+
+  const line = [];
+  for (let lon = -540; lon <= 540; lon += stepDeg) {
+    line.push([Number(termLat(lon).toFixed(3)), lon]);
+  }
+  const poleLat = decRad < 0 ? 85 : -85;
+  const nightPolygon = [
+    ...line,
+    [poleLat, 540],
+    [poleLat, -540],
+  ];
+
+  return {
+    nightPolygon,
+    line,
+    subsolarLat: decDeg,
+    subsolarLon: sunLon,
+  };
+}

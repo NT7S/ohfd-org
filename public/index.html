@@ -6,6 +6,7 @@
   <title>OHFD.ORG — Live Skimmer Directory, Telemetry &amp; WASM TX Hub</title>
   <meta name="description" content="Real-time QRSS-Plus style skimmer directory, live telemetry & Sub-Milliwatt Club leaderboard, and browser WASM audio generator for OHFD30/OHFD60/OHFD120 asynchronous deep-SNR HF beacons." />
   <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -204,13 +205,13 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
           <label class="small muted" style="display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
             <input type="checkbox" id="spot-submw-only" /> &le; 0 dBm
           </label>
-          <button class="btn tiny" id="btn-spots-fit" title="Toggle between Full World and auto-fitted view of active spots">View: Fit Spots</button>
+          <button class="btn tiny active" id="btn-spots-fit" title="Zoom to fit active spots">Fit Spots</button>
+          <button class="btn tiny" id="btn-spots-world" title="Zoom out to full world view">World</button>
           <button class="btn tiny" id="btn-refresh-spots">Refresh</button>
         </div>
 
         <div class="map-wrap">
-          <svg id="spots-map" viewBox="0 0 1000 500" role="img" aria-label="Live OHFD propagation paths map"></svg>
-          <div class="map-tooltip" id="spots-map-tooltip"></div>
+          <div id="spots-map" class="spots-leaflet-map" role="region" aria-label="Live OHFD propagation paths map"></div>
         </div>
         <div class="spots-legend" id="spots-map-legend"></div>
       </div>
@@ -508,6 +509,7 @@ OHF_APRS_PASSCODE=12345  # only needed if you also pass --aprs</pre>
     <a href="https://github.com/etherkit/JTEncode" target="_blank" rel="noopener">JTEncode</a>
   </footer>
 
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

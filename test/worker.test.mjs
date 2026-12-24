@@ -5,7 +5,7 @@ import test from "node:test";
 
 import { VALID_BAND_SET, classifyRegion, computeKmPerMw, distanceKm, gridToLatLon, normalizeGrid } from "../src/geo.js";
 import { validateCallsign, validateWebUrl } from "../src/validate.js";
-import { buildTerminatorPaths, computeSolarPosition } from "../public/terminator.js";
+import { buildTerminatorLatLngs, buildTerminatorPaths, computeSolarPosition } from "../public/terminator.js";
 import {
   aggregateSpotMapData,
   bandColor,
@@ -109,6 +109,8 @@ test("API: health, bands, canonical redirects, and CSP headers", async () => {
   assert.equal(spotsPage.status, 200);
   assert.equal(await spotsPage.text(), "<html><body>ASSET:/</body></html>");
   assert.doesNotMatch(spotsPage.headers.get("Content-Security-Policy"), /wasm-unsafe-eval/);
+  assert.match(spotsPage.headers.get("Content-Security-Policy"), /https:\/\/cdn\.jsdelivr\.net/);
+  assert.match(spotsPage.headers.get("Content-Security-Policy"), /https:\/\/\*\.basemaps\.cartocdn\.com/);
 
   const health = await (await worker.fetch(new Request("https://ohfd.org/api/v1/health"), env)).json();
   assert.equal(health.ok, true);
@@ -353,6 +355,16 @@ test("terminator: solar subsolar point and SVG night/greyline paths across seaso
   const eqPaths = buildTerminatorPaths(new Date("2026-03-20T18:00:00Z"));
   assert.doesNotMatch(eqPaths.nightPath, /NaN|Infinity/);
   assert.doesNotMatch(eqPaths.linePath, /NaN|Infinity/);
+
+  // Leaflet Web Mercator terminator spans [-540, +540] and stays clamped to [-85, 85]
+  const wLl = buildTerminatorLatLngs(new Date("2026-12-21T12:00:00Z"), 5);
+  assert.equal(wLl.line[0][1], -540);
+  assert.equal(wLl.line[wLl.line.length - 1][1], 540);
+  assert.equal(wLl.nightPolygon[wLl.nightPolygon.length - 1][0], 85);
+  assert.ok(wLl.line.every(([lat]) => Number.isFinite(lat) && lat >= -85 && lat <= 85));
+
+  const sLl = buildTerminatorLatLngs(new Date("2026-06-21T12:00:00Z"), 5);
+  assert.equal(sLl.nightPolygon[sLl.nightPolygon.length - 1][0], -85);
 });
 
 test("geodesic: great-circle curvature, antimeridian split, spot aggregation & fit zoom", () => {

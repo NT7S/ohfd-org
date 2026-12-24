@@ -669,10 +669,13 @@ function withSecurityHeaders(response, pathname) {
   if ((headers.get("Content-Type") || "").toLowerCase().includes("text/html")) {
     const scriptSrc = pathname.startsWith("/tx")
       ? "'self' 'unsafe-inline' 'wasm-unsafe-eval'"
-      : "'self' 'unsafe-inline'";
+      : "'self' 'unsafe-inline' https://cdn.jsdelivr.net";
+    const styleSrc = pathname.startsWith("/tx")
+      ? "'self' 'unsafe-inline'"
+      : "'self' 'unsafe-inline' https://cdn.jsdelivr.net";
     headers.set(
       "Content-Security-Policy",
-      `default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
+      `default-src 'self'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src 'self' data: https://*.basemaps.cartocdn.com; connect-src 'self'; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
     );
   }
   return new Response(response.body, {
