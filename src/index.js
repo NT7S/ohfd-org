@@ -388,20 +388,62 @@ async function handlePostHeartbeat(request, env, nowSec) {
 }
 
 /**
+ * Resolve TX coordinates from precision telemetry GPS (Schema 1/6) when valid,
+ * falling back to Maidenhead grid center.
+ */
+function resolveSpotCoords(grid, telemetry) {
+  if (telemetry && typeof telemetry === "object") {
+    const tLat = Number(telemetry.lat);
+    const tLon = Number(telemetry.lon);
+    if (
+      Number.isFinite(tLat) &&
+      Number.isFinite(tLon) &&
+      tLat >= -90 &&
+      tLat <= 90 &&
+      tLon >= -180 &&
+      tLon <= 180 &&
+      !(tLat === 0 && tLon === 0)
+    ) {
+      return { lat: Math.round(tLat * 1e4) / 1e4, lon: Math.round(tLon * 1e4) / 1e4 };
+    }
+  }
+  if (grid) {
+    const pos = gridToLatLon(grid);
+    if (pos) {
+      return { lat: Math.round(pos.lat * 1e4) / 1e4, lon: Math.round(pos.lon * 1e4) / 1e4 };
+    }
+  }
+  return null;
+}
+
+/**
  * GET /api/v1/spots
  */
 async function handleGetSpots(url, env, nowSec) {
   const band = url.searchParams.get("band")?.trim().toLowerCase() || "";
   const tier = url.searchParams.get("tier")?.trim().toUpperCase() || "";
+  const callRaw = url.searchParams.get("call")?.trim().toUpperCase() || "";
+  const sinceRaw = url.searchParams.get("since_sec");
   const submwOnly = url.searchParams.get("submw") === "1";
-  const rawLimit = Number(url.searchParams.get("limit") || 50);
-  const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 50;
+  const rawLimit = Number(url.searchParams.get("limit") || 100);
+  const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 300) : 100;
 
   if (band && !VALID_BAND_SET.has(band)) {
     return jsonResponse({ ok: false, error: "Invalid band filter" }, 400);
   }
   if (tier && !["OHFD30", "OHFD60", "OHFD120"].includes(tier)) {
     return jsonResponse({ ok: false, error: "Invalid tier filter" }, 400);
+  }
+  if (callRaw && !/^[A-Z0-9/-]{1,16}$/.test(callRaw)) {
+    return jsonResponse({ ok: false, error: "Invalid callsign filter" }, 400);
+  }
+  let sinceSec = null;
+  if (sinceRaw !== null && sinceRaw !== "") {
+    const parsedSince = Number(sinceRaw);
+    if (!Number.isInteger(parsedSince) || parsedSince < 60 || parsedSince > 30 * 86400) {
+      return jsonResponse({ ok: false, error: "Invalid since_sec filter (60..2592000)" }, 400);
+    }
+    sinceSec = parsedSince;
   }
 
   const clauses = [];
@@ -413,6 +455,15 @@ async function handleGetSpots(url, env, nowSec) {
   if (tier) {
     clauses.push("tier = ?");
     binds.push(tier);
+  }
+  if (callRaw) {
+    const like = `${callRaw}%`;
+    clauses.push("(tx_call LIKE ? OR rx_call LIKE ?)");
+    binds.push(like, like);
+  }
+  if (sinceSec !== null) {
+    clauses.push("ts >= ?");
+    binds.push(nowSec - sinceSec);
   }
   if (submwOnly) {
     clauses.push("tx_pwr_dbm IS NOT NULL AND tx_pwr_dbm <= 0");
@@ -426,25 +477,34 @@ async function handleGetSpots(url, env, nowSec) {
     .bind(...binds, limit)
     .all();
 
-  const spots = (spotsRes.results || []).map((r) => ({
-    id: r.id,
-    ts: r.ts,
-    ts_utc: new Date(r.ts * 1000).toISOString(),
-    tx_call: r.tx_call,
-    tx_ssid: r.tx_ssid,
-    tx_grid: r.tx_grid,
-    tx_pwr_dbm: r.tx_pwr_dbm,
-    tier: r.tier,
-    schema_id: r.schema_id,
-    telemetry: safeJsonObject(r.telemetry_json),
-    rx_call: r.rx_call,
-    rx_grid: r.rx_grid,
-    band: r.band,
-    freq_hz: r.freq_hz,
-    snr_db: r.snr_db,
-    distance_km: r.distance_km,
-    km_per_mw: r.km_per_mw,
-  }));
+  const spots = (spotsRes.results || []).map((r) => {
+    const telemetry = safeJsonObject(r.telemetry_json);
+    const txPos = resolveSpotCoords(r.tx_grid, telemetry);
+    const rxPos = resolveSpotCoords(r.rx_grid, null);
+    return {
+      id: r.id,
+      ts: r.ts,
+      ts_utc: new Date(r.ts * 1000).toISOString(),
+      tx_call: r.tx_call,
+      tx_ssid: r.tx_ssid,
+      tx_grid: r.tx_grid,
+      tx_lat: txPos ? txPos.lat : null,
+      tx_lon: txPos ? txPos.lon : null,
+      tx_pwr_dbm: r.tx_pwr_dbm,
+      tier: r.tier,
+      schema_id: r.schema_id,
+      telemetry,
+      rx_call: r.rx_call,
+      rx_grid: r.rx_grid,
+      rx_lat: rxPos ? rxPos.lat : null,
+      rx_lon: rxPos ? rxPos.lon : null,
+      band: r.band,
+      freq_hz: r.freq_hz,
+      snr_db: r.snr_db,
+      distance_km: r.distance_km,
+      km_per_mw: r.km_per_mw,
+    };
+  });
 
   // Sub-Milliwatt Club leaderboard (<= 0 dBm, last 30 days, best km/mW per TX+RX+band)
   const lbRes = await env.DB.prepare(

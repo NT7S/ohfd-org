@@ -500,6 +500,83 @@ pre.code-block {
   font-size: 0.88rem;
 }
 
+/* Spots Propagation Map Toolbar & Legend */
+.spots-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.75rem;
+}
+
+.spot-input {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 0.78rem;
+  padding: 0.25rem 0.55rem;
+  width: 175px;
+  text-transform: uppercase;
+}
+.spot-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.spot-input::placeholder {
+  text-transform: none;
+  color: var(--muted);
+}
+
+.btn.active {
+  background: #12283d;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.spots-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.65rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.legend-diamond {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: #f59e0b;
+  transform: rotate(45deg);
+  border: 1px solid #0b1017;
+}
+
+tr.spot-row {
+  cursor: pointer;
+  transition: background 0.1s;
+}
+tr.spot-row:hover {
+  background: rgba(56, 189, 248, 0.08);
+}
+tr.spot-row.selected {
+  background: rgba(56, 189, 248, 0.16);
+}
+
 footer {
   border-top: 1px solid var(--border);
   padding: 1.25rem 1.5rem 2rem;

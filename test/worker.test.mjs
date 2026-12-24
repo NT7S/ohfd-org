@@ -6,6 +6,13 @@ import test from "node:test";
 import { VALID_BAND_SET, classifyRegion, computeKmPerMw, distanceKm, gridToLatLon, normalizeGrid } from "../src/geo.js";
 import { validateCallsign, validateWebUrl } from "../src/validate.js";
 import { buildTerminatorPaths, computeSolarPosition } from "../public/terminator.js";
+import {
+  aggregateSpotMapData,
+  bandColor,
+  buildGeodesicSegments,
+  computeFitViewBox,
+  snrColor,
+} from "../public/geodesic.js";
 import worker from "../src/index.js";
 
 /**
@@ -288,13 +295,25 @@ test("API: spots ingestion, dedupe, Sub-Milliwatt leaderboard & cron pruning", a
   assert.equal(s2.status, 200);
   assert.equal((await s2.json()).deduped, true);
 
-  // GET /api/v1/spots shows spot + Sub-Milliwatt Club leaderboard entry
-  const listRes = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots?submw=1"), env)).json();
+  // GET /api/v1/spots shows spot + resolved coordinates + Sub-Milliwatt Club leaderboard
+  const listRes = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots?submw=1&call=NT7S&since_sec=3600"), env)).json();
   assert.equal(listRes.ok, true);
   assert.equal(listRes.spots.length, 1);
   assert.equal(listRes.spots[0].telemetry.voltage_v, 4.8);
+  assert.ok(listRes.spots[0].tx_lat > 45 && listRes.spots[0].tx_lon < -123);
+  assert.ok(listRes.spots[0].rx_lat > 50 && listRes.spots[0].rx_lon > 14);
   assert.equal(listRes.submw_leaderboard.length, 1);
   assert.equal(listRes.submw_leaderboard[0].tx_call, "NT7S");
+
+  // Callsign filter also matches rx_call and rejects invalid query params
+  const rxMatch = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots?call=OK1HRA"), env)).json();
+  assert.equal(rxMatch.spots.length, 1);
+  const noMatch = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots?call=W1AW"), env)).json();
+  assert.equal(noMatch.spots.length, 0);
+  const badCall = await worker.fetch(new Request("https://ohfd.org/api/v1/spots?call=BAD%20CALL!"), env);
+  assert.equal(badCall.status, 400);
+  const badSince = await worker.fetch(new Request("https://ohfd.org/api/v1/spots?since_sec=10"), env);
+  assert.equal(badSince.status, 400);
 
   // Insert an expired 40-day-old spot and verify scheduled() cron prunes only the old one
   const oldTs = Math.floor(Date.now() / 1000) - 40 * 86400;
@@ -334,6 +353,41 @@ test("terminator: solar subsolar point and SVG night/greyline paths across seaso
   const eqPaths = buildTerminatorPaths(new Date("2026-03-20T18:00:00Z"));
   assert.doesNotMatch(eqPaths.nightPath, /NaN|Infinity/);
   assert.doesNotMatch(eqPaths.linePath, /NaN|Infinity/);
+});
+
+test("geodesic: great-circle curvature, antimeridian split, spot aggregation & fit zoom", () => {
+  // Oregon -> Czechia curves north past 70 deg N over Greenland without splitting
+  const orToCz = buildGeodesicSegments(45.1, -123.12, 50.44, 15.38, 40);
+  assert.equal(orToCz.segments.length, 1);
+  assert.ok(orToCz.midpoint.lat > 70, `expected polar curvature >70N, got ${orToCz.midpoint.lat}`);
+
+  // Oregon (-123) -> Tokyo (+139.7) crosses +/-180 deg antimeridian -> cleanly split into 2 segments
+  const transPac = buildGeodesicSegments(45.1, -123.12, 35.68, 139.69, 40);
+  assert.equal(transPac.segments.length, 2, "trans-Pacific arc must split cleanly at +/-180");
+  for (const seg of transPac.segments) {
+    for (let i = 1; i < seg.length; i++) {
+      assert.ok(Math.abs(seg[i].x - seg[i - 1].x) < 120, "no wrap-around horizontal slash");
+    }
+  }
+
+  // Spot aggregation deduplicates repeated TX->RX->band spots and zooms cleanly onto Europe
+  const agg = aggregateSpotMapData([
+    { id: 2, ts: 2000, tx_call: "GM0DYU", tx_ssid: 0, tx_grid: "IO97bk", tx_lat: 57.44, tx_lon: -1.87, rx_call: "OK1HRA", rx_grid: "JO60", rx_lat: 50.5, rx_lon: 13.0, band: "40m", tier: "OHFD30", snr_db: -0.7, tx_pwr_dbm: 43, distance_km: 1237, km_per_mw: 0.1 },
+    { id: 1, ts: 1900, tx_call: "GM0DYU", tx_ssid: 0, tx_grid: "IO97bk", tx_lat: 57.44, tx_lon: -1.87, rx_call: "OK1HRA", rx_grid: "JO60", rx_lat: 50.5, rx_lon: 13.0, band: "40m", tier: "OHFD30", snr_db: 0.2, tx_pwr_dbm: 43, distance_km: 1237, km_per_mw: 0.1 },
+    { id: 3, ts: 1950, tx_call: "HB9BRJ", tx_ssid: 0, tx_grid: "JN47hq", tx_lat: 47.69, tx_lon: 8.62, rx_call: "OK1HRA", rx_grid: "JO60", rx_lat: 50.5, rx_lon: 13.0, band: "40m", tier: "OHFD30", snr_db: -13.7, tx_pwr_dbm: 47, distance_km: 446, km_per_mw: 0 },
+  ]);
+  assert.equal(agg.links.length, 2);
+  assert.equal(agg.stations.length, 3);
+  const gmLink = agg.links.find((l) => l.tx_call === "GM0DYU");
+  assert.equal(gmLink.count, 2);
+  assert.equal(gmLink.latest_snr, -0.7);
+  assert.equal(gmLink.best_snr, 0.2);
+
+  const vb = computeFitViewBox(agg.stations, agg.links);
+  assert.equal(vb.isZoomed, true);
+  assert.ok(vb.w < 400 && vb.h < 200, `expected zoomed European viewBox, got ${JSON.stringify(vb)}`);
+  assert.equal(bandColor("40m"), "#38bdf8");
+  assert.equal(snrColor(-26), "#e879f9");
 });
 
 test("static_skimmers.json: every entry has valid callsign, grid, bands, and optional https web_url", () => {

@@ -154,7 +154,7 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
           <div class="stat-val" id="stat-spots-24h">&mdash;</div>
         </div>
         <div class="stat-box">
-          <div class="stat-label">Unique Beacons (24h)</div>
+          <div class="stat-label">Unique MEPTs / Beacons (24h)</div>
           <div class="stat-val" id="stat-tx-24h">&mdash;</div>
         </div>
         <div class="stat-box">
@@ -163,34 +163,74 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
         </div>
       </div>
 
+      <div class="card" id="spots-map-card">
+        <div class="card-header">
+          <h2>OHFD Propagation Map</h2>
+          <span class="small muted mono" id="spots-map-caption">Loading spots&hellip;</span>
+        </div>
+
+        <div class="spots-toolbar">
+          <input
+            type="search"
+            id="spot-call-filter"
+            class="spot-input mono"
+            placeholder="Callsign (TX or RX)..."
+            maxlength="16"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Filter by TX or RX callsign"
+          />
+          <select id="spot-window-filter" class="btn tiny" aria-label="Time window">
+            <option value="900">15 min</option>
+            <option value="3600">1 hour</option>
+            <option value="21600">6 hours</option>
+            <option value="86400" selected>24 hours</option>
+            <option value="604800">7 days</option>
+            <option value="">All (30d)</option>
+          </select>
+          <select id="spot-band-filter" class="btn tiny" aria-label="Band filter">
+            <option value="">All Bands</option>
+          </select>
+          <select id="spot-tier-filter" class="btn tiny" aria-label="Tier filter">
+            <option value="">All Tiers</option>
+            <option value="OHFD30">OHFD30</option>
+            <option value="OHFD60">OHFD60</option>
+            <option value="OHFD120">OHFD120</option>
+          </select>
+          <select id="spot-color-mode" class="btn tiny" aria-label="Arc color mode">
+            <option value="band" selected>Color: Band</option>
+            <option value="snr">Color: SNR</option>
+          </select>
+          <label class="small muted" style="display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
+            <input type="checkbox" id="spot-submw-only" /> &le; 0 dBm
+          </label>
+          <button class="btn tiny" id="btn-spots-fit" title="Toggle between Full World and auto-fitted view of active spots">View: Fit Spots</button>
+          <button class="btn tiny" id="btn-refresh-spots">Refresh</button>
+        </div>
+
+        <div class="map-wrap">
+          <svg id="spots-map" viewBox="0 0 1000 500" role="img" aria-label="Live OHFD propagation paths map"></svg>
+          <div class="map-tooltip" id="spots-map-tooltip"></div>
+        </div>
+        <div class="spots-legend" id="spots-map-legend"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Live Decoded Spots &amp; Telemetry Feed</h2>
+          <div class="filter-row" id="spots-selection-bar">
+            <span class="small muted" id="spots-feed-hint">Click any path, station pin, or table row to highlight propagation arcs</span>
+          </div>
+        </div>
+        <div id="spots-container"></div>
+      </div>
+
       <div class="card">
         <div class="card-header">
           <h2>Sub-Milliwatt Club Leaderboard (&le; 0 dBm / 1 mW &mdash; Last 30 Days)</h2>
           <span class="small muted">Ranked by great-circle km per milliwatt</span>
         </div>
         <div id="submw-container"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <h2>Live Decoded Spots &amp; Telemetry Feed</h2>
-          <div class="filter-row">
-            <select id="spot-band-filter" class="btn tiny">
-              <option value="">All Bands</option>
-            </select>
-            <select id="spot-tier-filter" class="btn tiny">
-              <option value="">All Tiers</option>
-              <option value="OHFD30">OHFD30</option>
-              <option value="OHFD60">OHFD60</option>
-              <option value="OHFD120">OHFD120</option>
-            </select>
-            <label class="small muted" style="display:inline-flex;align-items:center;gap:0.3rem;cursor:pointer;">
-              <input type="checkbox" id="spot-submw-only" /> &le; 0 dBm only
-            </label>
-            <button class="btn tiny" id="btn-refresh-spots">Refresh</button>
-          </div>
-        </div>
-        <div id="spots-container"></div>
       </div>
     </section>
 

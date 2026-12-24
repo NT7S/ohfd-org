@@ -5,6 +5,17 @@
 
 import { WORLD_LAND_D } from "./world-land.js";
 import { buildTerminatorPaths } from "./terminator.js";
+import {
+  BAND_COLORS,
+  aggregateSpotMapData,
+  bandColor,
+  buildGeodesicSegments,
+  computeFitViewBox,
+  latToY,
+  lonToX,
+  segmentToPathD,
+  snrColor,
+} from "./geodesic.js";
 
 const state = {
   route: "directory",
@@ -13,10 +24,11 @@ const state = {
   skimmerData: null,
   spotsData: null,
   bands: [],
+  spotColorMode: "band",
+  spotFitZoom: true,
+  selectedLinkKey: null,
+  selectedCallsign: null,
 };
-
-function lonToX(lon) { return ((lon + 180) / 360) * 1000; }
-function latToY(lat) { return ((90 - lat) / 180) * 500; }
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -118,24 +130,24 @@ function setRoute(route, pushState = false, hashId = "") {
   }
 }
 
-/* ==================== WORLD MAP ==================== */
+/* ==================== WORLD MAP BASE ==================== */
 
-function renderWorldMap(skimmers) {
-  const svg = document.getElementById("world-map");
-  const tooltip = document.getElementById("map-tooltip");
+function renderBaseWorldMap(svg, idPrefix, scale = 1) {
   svg.replaceChildren();
 
   // Ocean background
   svg.appendChild(svgEl("rect", { x: 0, y: 0, width: 1000, height: 500, fill: "#09111b" }));
 
   // Defs for clipped, softly feathered day/night terminator
+  const clipId = `${idPrefix}-clip`;
+  const blurId = `${idPrefix}-blur`;
   const defs = svgEl("defs");
-  const clip = svgEl("clipPath", { id: "map-clip" });
+  const clip = svgEl("clipPath", { id: clipId });
   clip.appendChild(svgEl("rect", { x: 0, y: 0, width: 1000, height: 500 }));
   defs.appendChild(clip);
 
   const blurFilter = svgEl("filter", {
-    id: "night-blur",
+    id: blurId,
     x: "-10%",
     y: "-10%",
     width: "120%",
@@ -146,7 +158,7 @@ function renderWorldMap(skimmers) {
   svg.appendChild(defs);
 
   // Maidenhead field grid (every 20 deg lon, 10 deg lat)
-  const gridG = svgEl("g", { stroke: "#152233", "stroke-width": 0.7 });
+  const gridG = svgEl("g", { stroke: "#152233", "stroke-width": (0.7 * scale).toFixed(2) });
   for (let lon = -160; lon <= 160; lon += 20) {
     const x = lonToX(lon);
     gridG.appendChild(svgEl("line", { x1: x, y1: 0, x2: x, y2: 500 }));
@@ -160,7 +172,9 @@ function renderWorldMap(skimmers) {
   // Equator
   svg.appendChild(svgEl("line", {
     x1: 0, y1: 250, x2: 1000, y2: 250,
-    stroke: "#1d3147", "stroke-width": 1, "stroke-dasharray": "4 4",
+    stroke: "#1d3147",
+    "stroke-width": (1 * scale).toFixed(2),
+    "stroke-dasharray": `${(4 * scale).toFixed(1)} ${(4 * scale).toFixed(1)}`,
   }));
 
   // Continents & islands (Natural Earth 110m accurate vector coastlines)
@@ -168,7 +182,7 @@ function renderWorldMap(skimmers) {
     d: WORLD_LAND_D,
     fill: "#19293b",
     stroke: "#344f6c",
-    "stroke-width": 0.75,
+    "stroke-width": (0.75 * scale).toFixed(2),
     "stroke-linejoin": "round",
     "fill-rule": "evenodd",
   }));
@@ -176,23 +190,30 @@ function renderWorldMap(skimmers) {
   // Subtle day/night terminator & twilight feather
   const term = buildTerminatorPaths(new Date());
   const termG = svgEl("g", {
-    "clip-path": "url(#map-clip)",
+    "clip-path": `url(#${clipId})`,
     style: "pointer-events:none;",
   });
   termG.appendChild(svgEl("path", {
     d: term.nightPath,
     fill: "#02050a",
     opacity: 0.45,
-    filter: "url(#night-blur)",
+    filter: `url(#${blurId})`,
   }));
   termG.appendChild(svgEl("path", {
     d: term.linePath,
     fill: "none",
     stroke: "#f59e0b",
     "stroke-opacity": 0.22,
-    "stroke-width": 0.9,
+    "stroke-width": (0.9 * scale).toFixed(2),
   }));
   svg.appendChild(termG);
+}
+
+function renderWorldMap(skimmers) {
+  const svg = document.getElementById("world-map");
+  const tooltip = document.getElementById("map-tooltip");
+  svg.setAttribute("viewBox", "0 0 1000 500");
+  renderBaseWorldMap(svg, "dir-map", 1);
 
   // Skimmer markers
   const colorByStatus = {
@@ -376,6 +397,323 @@ function renderTelemetryChips(telem) {
   return chips.map((c) => el("span", { class: "telem-chip", text: c }));
 }
 
+function formatTelemetryText(telem) {
+  if (!telem) return "";
+  const parts = [];
+  if (telem.voltage_v !== undefined) parts.push(`${telem.voltage_v} V`);
+  if (telem.temp_c !== undefined) parts.push(`${telem.temp_c} °C`);
+  if (telem.pressure_hpa !== undefined) parts.push(`${telem.pressure_hpa} hPa`);
+  if (telem.humidity_pct !== undefined) parts.push(`${telem.humidity_pct}%`);
+  if (telem.altitude_m !== undefined) parts.push(`${telem.altitude_m} m`);
+  if (telem.tag) parts.push(`tag=${telem.tag}`);
+  if (telem.text) parts.push(telem.text);
+  return parts.join(" · ");
+}
+
+function positionTooltip(svg, tooltip, ev) {
+  const rect = svg.getBoundingClientRect();
+  const maxL = Math.max(8, rect.width - 255);
+  const maxT = Math.max(8, rect.height - 96);
+  const left = Math.min(maxL, Math.max(8, ev.clientX - rect.left + 12));
+  const top = Math.min(maxT, Math.max(8, ev.clientY - rect.top - 10));
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+  tooltip.style.display = "block";
+}
+
+function renderSpotsMap(spots) {
+  const svg = document.getElementById("spots-map");
+  const tooltip = document.getElementById("spots-map-tooltip");
+  const legendEl = document.getElementById("spots-map-legend");
+  const capEl = document.getElementById("spots-map-caption");
+  const fitBtn = document.getElementById("btn-spots-fit");
+  if (!svg) return;
+
+  const { links, stations } = aggregateSpotMapData(spots);
+  const vb = state.spotFitZoom
+    ? computeFitViewBox(stations, links)
+    : { x: 0, y: 0, w: 1000, h: 500, isZoomed: false };
+  const scale = vb.w / 1000;
+
+  svg.setAttribute(
+    "viewBox",
+    `${vb.x.toFixed(1)} ${vb.y.toFixed(1)} ${vb.w.toFixed(1)} ${vb.h.toFixed(1)}`
+  );
+  if (fitBtn) {
+    fitBtn.textContent = state.spotFitZoom && vb.isZoomed ? "View: Fit Spots" : "View: World";
+    fitBtn.classList.toggle("active", state.spotFitZoom && vb.isZoomed);
+  }
+
+  renderBaseWorldMap(svg, "spots-map", scale);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const hasSelection = Boolean(state.selectedLinkKey || state.selectedCallsign);
+  const showAllBadges = links.length <= 12;
+
+  const arcsG = svgEl("g");
+  const badgesG = svgEl("g");
+  const activeBands = new Set();
+
+  // Sort oldest-first so freshest / selected arcs paint cleanly on top
+  const sortedLinks = [...links].sort((a, b) => {
+    const aSel = a.key === state.selectedLinkKey ? 1 : 0;
+    const bSel = b.key === state.selectedLinkKey ? 1 : 0;
+    if (aSel !== bSel) return aSel - bSel;
+    return a.latest_ts - b.latest_ts;
+  });
+
+  for (const link of sortedLinks) {
+    activeBands.add(link.band);
+    const col =
+      state.spotColorMode === "snr" ? snrColor(link.latest_snr) : bandColor(link.band);
+    const ageSec = Math.max(0, nowSec - link.latest_ts);
+    const ageFade = ageSec <= 1800 ? 0.94 : ageSec <= 21600 ? 0.76 : 0.52;
+
+    const isSelected =
+      link.key === state.selectedLinkKey ||
+      (state.selectedCallsign &&
+        (link.tx_full === state.selectedCallsign || link.rx_call === state.selectedCallsign));
+    const opacity = hasSelection ? (isSelected ? 1.0 : 0.18) : ageFade;
+    const strokeW = (isSelected ? 3.0 : 1.9) * scale;
+
+    const geo = buildGeodesicSegments(link.tx_lat, link.tx_lon, link.rx_lat, link.rx_lon, 40);
+    const linkG = svgEl("g", { style: "cursor:pointer;" });
+
+    for (const seg of geo.segments) {
+      const d = segmentToPathD(seg);
+      if (isSelected) {
+        linkG.appendChild(svgEl("path", {
+          d,
+          fill: "none",
+          stroke: col,
+          "stroke-width": (6.5 * scale).toFixed(2),
+          "stroke-linecap": "round",
+          opacity: 0.25,
+        }));
+      }
+      linkG.appendChild(svgEl("path", {
+        d,
+        fill: "none",
+        stroke: col,
+        "stroke-width": strokeW.toFixed(2),
+        "stroke-linecap": "round",
+        opacity: opacity.toFixed(2),
+      }));
+      // Wide invisible hit target for easy hover/click
+      linkG.appendChild(svgEl("path", {
+        d,
+        fill: "none",
+        stroke: "transparent",
+        "stroke-width": (12 * scale).toFixed(2),
+      }));
+    }
+
+    const showLinkTip = (ev) => {
+      const snrStr = `${link.latest_snr > 0 ? "+" : ""}${link.latest_snr} dB`;
+      const bestStr =
+        link.count > 1 && link.best_snr !== link.latest_snr
+          ? ` (best ${link.best_snr > 0 ? "+" : ""}${link.best_snr} dB)`
+          : "";
+      const telemStr = formatTelemetryText(link.telemetry);
+      tooltip.replaceChildren(
+        el("div", { class: "mono", style: "font-weight:700;color:#e6edf6;" },
+          `${link.tx_full} (${link.tx_grid || "—"}) → ${link.rx_call} (${link.rx_grid})`),
+        el("div", { class: "small mono", style: `color:${col};margin-top:0.15rem;` },
+          `${link.band} · ${link.tiers.join("/")} · SNR ${snrStr}${bestStr}`),
+        el("div", { class: "small muted", style: "margin-top:0.15rem;" },
+          `${formatPower(link.tx_pwr_dbm)} · ${link.distance_km !== null ? `${link.distance_km} km` : "—"} · ${formatAge(ageSec)}${link.count > 1 ? ` (${link.count} spots)` : ""}`),
+        telemStr
+          ? el("div", { class: "small mono", style: "color:#bae6fd;margin-top:0.2rem;" }, telemStr)
+          : null
+      );
+      positionTooltip(svg, tooltip, ev);
+    };
+
+    linkG.addEventListener("mouseenter", showLinkTip);
+    linkG.addEventListener("mousemove", showLinkTip);
+    linkG.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
+    linkG.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      state.selectedCallsign = null;
+      state.selectedLinkKey = state.selectedLinkKey === link.key ? null : link.key;
+      renderSpots();
+    });
+
+    arcsG.appendChild(linkG);
+
+    // Compact PSKReporter-style SNR pill at geodesic midpoint when uncluttered or selected
+    if ((showAllBadges && !hasSelection) || isSelected) {
+      const mp = geo.midpoint;
+      const snrTxt = `${link.latest_snr > 0 ? "+" : ""}${link.latest_snr} dB`;
+      const pillW = (snrTxt.length * 6.0 + 10) * scale;
+      const pillH = 14 * scale;
+      const bg = svgEl("g", { style: "pointer-events:none;" });
+      bg.appendChild(svgEl("rect", {
+        x: (mp.x - pillW / 2).toFixed(1),
+        y: (mp.y - pillH / 2).toFixed(1),
+        width: pillW.toFixed(1),
+        height: pillH.toFixed(1),
+        rx: (3.5 * scale).toFixed(1),
+        fill: "#0b1017",
+        "fill-opacity": 0.88,
+        stroke: col,
+        "stroke-width": (0.9 * scale).toFixed(2),
+      }));
+      const txt = svgEl("text", {
+        x: mp.x.toFixed(1),
+        y: (mp.y + 3.2 * scale).toFixed(1),
+        fill: "#e6edf6",
+        "text-anchor": "middle",
+        "font-size": (9.2 * scale).toFixed(1),
+        "font-family": "ui-monospace, SFMono-Regular, monospace",
+        "font-weight": "700",
+      });
+      txt.textContent = snrTxt;
+      bg.appendChild(txt);
+      badgesG.appendChild(bg);
+    }
+  }
+  svg.appendChild(arcsG);
+
+  // Station markers (amber diamond for TX MEPTs/Beacons, emerald circle for RX Skimmers)
+  const pinsG = svgEl("g");
+  for (const st of stations) {
+    const cx = lonToX(st.lon);
+    const cy = latToY(st.lat);
+    const isSelStation =
+      state.selectedCallsign === st.callsign ||
+      (state.selectedLinkKey &&
+        links.some(
+          (l) =>
+            l.key === state.selectedLinkKey &&
+            (l.tx_full === st.callsign || l.rx_call === st.callsign)
+        ));
+    const dim = hasSelection && !isSelStation;
+
+    const pinG = svgEl("g", {
+      style: "cursor:pointer;",
+      opacity: dim ? "0.3" : "1",
+    });
+
+    if (st.isRx) {
+      pinG.appendChild(svgEl("circle", {
+        cx: cx.toFixed(1),
+        cy: cy.toFixed(1),
+        r: (9.5 * scale).toFixed(2),
+        fill: "#34d399",
+        opacity: 0.22,
+      }));
+      pinG.appendChild(svgEl("circle", {
+        cx: cx.toFixed(1),
+        cy: cy.toFixed(1),
+        r: (5.2 * scale).toFixed(2),
+        fill: "#34d399",
+        stroke: st.isTx ? "#f59e0b" : "#0b1017",
+        "stroke-width": ((st.isTx ? 2.1 : 1.5) * scale).toFixed(2),
+      }));
+    } else {
+      // TX-only beacon / MEPT: crisp amber diamond
+      const r = 5.4 * scale;
+      const pts = `${cx.toFixed(1)},${(cy - r).toFixed(1)} ${(cx + r).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + r).toFixed(1)} ${(cx - r).toFixed(1)},${cy.toFixed(1)}`;
+      pinG.appendChild(svgEl("polygon", {
+        points: pts,
+        fill: "#f59e0b",
+        stroke: "#0b1017",
+        "stroke-width": (1.4 * scale).toFixed(2),
+      }));
+    }
+
+    const roleLabel = st.isTx && st.isRx ? "TX + RX Skimmer" : st.isRx ? "RX Skimmer" : "TX MEPT / Beacon";
+    const showPinTip = (ev) => {
+      tooltip.replaceChildren(
+        el("div", { class: "mono", style: "font-weight:700;color:#e6edf6;" },
+          `${st.callsign}${st.grid ? ` (${st.grid})` : ""}`),
+        el("div", { class: "small muted" },
+          `${roleLabel} · ${st.bands.join(", ")} · ${st.spots} spot${st.spots === 1 ? "" : "s"}`),
+        el("div", { class: "small mono", style: "margin-top:0.15rem;color:#93c5fd;" },
+          `Best SNR ${st.bestSnr > 0 ? "+" : ""}${st.bestSnr} dB${st.maxDistKm > 0 ? ` · Max ${st.maxDistKm} km` : ""}`),
+        el("div", { class: "small muted", style: "margin-top:0.2rem;" }, "Click pin to highlight station paths")
+      );
+      positionTooltip(svg, tooltip, ev);
+    };
+    pinG.addEventListener("mouseenter", showPinTip);
+    pinG.addEventListener("mousemove", showPinTip);
+    pinG.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
+    pinG.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      state.selectedLinkKey = null;
+      state.selectedCallsign = state.selectedCallsign === st.callsign ? null : st.callsign;
+      renderSpots();
+    });
+
+    // Callsign label (always visible when <= 30 stations or selected)
+    if (stations.length <= 30 || isSelStation) {
+      const lbl = svgEl("text", {
+        x: (cx + 7.5 * scale).toFixed(1),
+        y: (cy + 3.2 * scale).toFixed(1),
+        fill: st.isRx ? "#a7f3d0" : "#fde68a",
+        "font-size": (10.5 * scale).toFixed(1),
+        "font-family": "ui-monospace, SFMono-Regular, monospace",
+        "font-weight": "700",
+        style: "pointer-events:none;text-shadow:0 1px 3px #000;",
+      });
+      lbl.textContent = st.callsign;
+      pinG.appendChild(lbl);
+    }
+
+    pinsG.appendChild(pinG);
+  }
+  svg.appendChild(pinsG);
+  svg.appendChild(badgesG);
+
+  // Caption
+  const utcNow = new Date().toISOString().slice(11, 16) + " UTC";
+  const winSel = document.getElementById("spot-window-filter");
+  const winLbl = winSel ? winSel.options[winSel.selectedIndex]?.textContent || "" : "";
+  capEl.textContent = `${links.length} path${links.length === 1 ? "" : "s"} · ${spots.length} spot${spots.length === 1 ? "" : "s"} · ${winLbl} · ${utcNow}`;
+
+  // Legend strip
+  legendEl.replaceChildren(
+    el("span", { class: "legend-item" }, [
+      el("i", { class: "legend-diamond" }),
+      "TX MEPT / Beacon",
+    ]),
+    el("span", { class: "legend-item" }, [
+      el("i", { class: "dot online" }),
+      "RX Skimmer",
+    ])
+  );
+
+  if (state.spotColorMode === "snr") {
+    const snrItems = [
+      ["≥ −10 dB", "#34d399"],
+      ["−10..−18 dB", "#38bdf8"],
+      ["−18..−23 dB", "#f59e0b"],
+      ["< −23 dB (Deep)", "#e879f9"],
+    ];
+    for (const [label, col] of snrItems) {
+      legendEl.appendChild(
+        el("span", { class: "legend-item mono" }, [
+          el("i", { class: "legend-swatch", style: `background:${col};` }),
+          label,
+        ])
+      );
+    }
+  } else {
+    const bandList = activeBands.size > 0
+      ? Object.keys(BAND_COLORS).filter((b) => activeBands.has(b))
+      : ["40m", "30m", "20m", "17m", "15m", "10m"];
+    for (const b of bandList) {
+      legendEl.appendChild(
+        el("span", { class: "legend-item mono" }, [
+          el("i", { class: "legend-swatch", style: `background:${bandColor(b)};` }),
+          b,
+        ])
+      );
+    }
+  }
+}
+
 function renderSpots() {
   const data = state.spotsData;
   if (!data) return;
@@ -384,13 +722,41 @@ function renderSpots() {
   document.getElementById("stat-tx-24h").textContent = String(data.stats_24h.unique_tx);
   document.getElementById("stat-rx-24h").textContent = String(data.stats_24h.unique_rx);
 
+  renderSpotsMap(data.spots || []);
+
+  // Selection banner in spots feed header
+  const selBar = document.getElementById("spots-selection-bar");
+  if (selBar) {
+    if (state.selectedLinkKey || state.selectedCallsign) {
+      const label = state.selectedCallsign
+        ? `Highlighting ${state.selectedCallsign}`
+        : `Highlighting ${state.selectedLinkKey.replace(/\|/g, " · ")}`;
+      selBar.replaceChildren(
+        el("span", { class: "small mono", style: "color:var(--accent);" }, label),
+        el("button", {
+          class: "btn tiny",
+          text: "Clear Highlight",
+          onclick: () => {
+            state.selectedLinkKey = null;
+            state.selectedCallsign = null;
+            renderSpots();
+          },
+        })
+      );
+    } else {
+      selBar.replaceChildren(
+        el("span", { class: "small muted", text: "Click any arc, pin, or spot row to highlight propagation paths" })
+      );
+    }
+  }
+
   // Sub-Milliwatt Club Leaderboard
   const submwEl = document.getElementById("submw-container");
   submwEl.replaceChildren();
   if (!data.submw_leaderboard || data.submw_leaderboard.length === 0) {
     submwEl.appendChild(
       el("div", { class: "empty-state" }, [
-        "No sub-milliwatt (≤ 0 dBm) spots logged yet. Put a 100 µW (−10 dBm) or 10 µW (−20 dBm) OHFD beacon on the air and claim the #1 km/mW spot!",
+        "No sub-milliwatt (≤ 0 dBm) spots logged yet. Put a 100 µW (−10 dBm) or 10 µW (−20 dBm) OHFD MEPT/beacon on the air and claim the #1 km/mW spot!",
       ])
     );
   } else {
@@ -429,9 +795,7 @@ function renderSpots() {
   if (!data.spots || data.spots.length === 0) {
     spotsEl.appendChild(
       el("div", { class: "empty-state" }, [
-        "No live OHFD spots reported to ohfd.org yet. Start ",
-        el("code", { text: "ohfd-decode --directory-url https://ohfd.org" }),
-        " or check ",
+        "No OHFD spots match the current filter. Try widening the time window or check ",
         el("a", { href: "https://pskreporter.info/pskmap.html?preset&callsign=ZZZZZ&mode=OHFD30&timerange=86400", target: "_blank", rel: "noopener", text: "PSKReporter" }),
         ".",
       ])
@@ -442,7 +806,7 @@ function renderSpots() {
   const tbl = el("table", {}, [
     el("thead", {}, el("tr", {}, [
       el("th", { text: "UTC" }),
-      el("th", { text: "Beacon" }),
+      el("th", { text: "TX Station" }),
       el("th", { text: "Power" }),
       el("th", { text: "Tier / Band" }),
       el("th", { text: "SNR" }),
@@ -450,18 +814,36 @@ function renderSpots() {
       el("th", { text: "Telemetry" }),
       el("th", { text: "Skimmer" }),
     ])),
-    el("tbody", {}, data.spots.map((s) =>
-      el("tr", {}, [
+    el("tbody", {}, data.spots.map((s) => {
+      const txFull = s.tx_ssid ? `${s.tx_call}-${s.tx_ssid}` : s.tx_call;
+      const linkKey = `${txFull}|${s.rx_call}|${s.band}`;
+      const isHi =
+        state.selectedLinkKey === linkKey ||
+        state.selectedCallsign === txFull ||
+        state.selectedCallsign === s.rx_call;
+      const bandDot = el("i", {
+        class: "legend-swatch",
+        style: `background:${bandColor(s.band)};margin-right:0.35rem;vertical-align:middle;`,
+      });
+      return el("tr", {
+        class: `spot-row${isHi ? " selected" : ""}`,
+        onclick: () => {
+          state.selectedCallsign = null;
+          state.selectedLinkKey = state.selectedLinkKey === linkKey ? null : linkKey;
+          renderSpots();
+          document.getElementById("spots-map-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        },
+      }, [
         el("td", { class: "mono small muted", text: formatUtcShort(s.ts) }),
-        el("td", { class: "mono", style: "font-weight:700;" }, `${s.tx_call}${s.tx_ssid ? `-${s.tx_ssid}` : ""} ${s.tx_grid ? `(${s.tx_grid})` : "(NO_FIX)"}`),
+        el("td", { class: "mono", style: "font-weight:700;" }, `${txFull} ${s.tx_grid ? `(${s.tx_grid})` : "(NO_FIX)"}`),
         el("td", { class: "mono small", text: formatPower(s.tx_pwr_dbm) }),
-        el("td", { class: "mono small", text: `${s.tier} · ${s.band}` }),
-        el("td", { class: "mono", text: `${s.snr_db > 0 ? "+" : ""}${s.snr_db} dB` }),
+        el("td", { class: "mono small" }, [bandDot, `${s.tier} · ${s.band}`]),
+        el("td", { class: "mono", style: `color:${snrColor(s.snr_db)};font-weight:600;`, text: `${s.snr_db > 0 ? "+" : ""}${s.snr_db} dB` }),
         el("td", { class: "mono small", text: s.distance_km !== null ? `${s.distance_km} km` : "—" }),
         el("td", {}, renderTelemetryChips(s.telemetry)),
         el("td", { class: "mono small", text: `${s.rx_call} (${s.rx_grid})` }),
-      ])
-    )),
+      ]);
+    })),
   ]);
   spotsEl.appendChild(el("div", { class: "table-scroll" }, tbl));
 }
@@ -522,13 +904,18 @@ async function loadSkimmers() {
 async function loadSpots() {
   const band = document.getElementById("spot-band-filter").value;
   const tier = document.getElementById("spot-tier-filter").value;
+  const call = (document.getElementById("spot-call-filter")?.value || "").trim().toUpperCase();
+  const sinceSec = document.getElementById("spot-window-filter")?.value || "";
   const submw = document.getElementById("spot-submw-only").checked ? "1" : "";
   const qs = new URLSearchParams();
+  qs.set("limit", "200");
   if (band) qs.set("band", band);
   if (tier) qs.set("tier", tier);
+  if (call) qs.set("call", call);
+  if (sinceSec) qs.set("since_sec", sinceSec);
   if (submw) qs.set("submw", "1");
   try {
-    const res = await fetch(`/api/v1/spots${qs.toString() ? `?${qs}` : ""}`);
+    const res = await fetch(`/api/v1/spots?${qs}`);
     const data = await res.json();
     if (!data.ok) throw new Error(data.error || "API error");
     state.spotsData = data;
@@ -576,7 +963,43 @@ function init() {
   document.getElementById("btn-refresh-spots").addEventListener("click", loadSpots);
   document.getElementById("spot-band-filter").addEventListener("change", loadSpots);
   document.getElementById("spot-tier-filter").addEventListener("change", loadSpots);
+  document.getElementById("spot-window-filter").addEventListener("change", loadSpots);
   document.getElementById("spot-submw-only").addEventListener("change", loadSpots);
+
+  const callInput = document.getElementById("spot-call-filter");
+  let callTimer = null;
+  callInput.addEventListener("input", () => {
+    clearTimeout(callTimer);
+    callTimer = setTimeout(() => {
+      state.selectedLinkKey = null;
+      state.selectedCallsign = null;
+      loadSpots();
+    }, 280);
+  });
+  callInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      clearTimeout(callTimer);
+      loadSpots();
+    }
+  });
+
+  document.getElementById("spot-color-mode").addEventListener("change", (ev) => {
+    state.spotColorMode = ev.target.value;
+    renderSpots();
+  });
+  document.getElementById("btn-spots-fit").addEventListener("click", () => {
+    state.spotFitZoom = !state.spotFitZoom;
+    renderSpots();
+  });
+  document.getElementById("spots-map").addEventListener("click", (ev) => {
+    if (ev.target.id === "spots-map" || ev.target.tagName === "rect") {
+      if (state.selectedLinkKey || state.selectedCallsign) {
+        state.selectedLinkKey = null;
+        state.selectedCallsign = null;
+        renderSpots();
+      }
+    }
+  });
 
   setRoute(routeFromPath(window.location.pathname), false);
   loadSkimmers();
