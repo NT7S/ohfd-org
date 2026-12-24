@@ -373,9 +373,11 @@ main {
 }
 
 .ohf-station-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
   cursor: pointer;
 }
 
@@ -420,7 +422,8 @@ main {
 .ohf-call-label {
   position: absolute;
   left: 12px;
-  top: -12px;
+  top: 0;
+  transform: translateY(-50%);
   font-family: var(--mono);
   font-size: 14px;
   font-weight: 700;
@@ -447,7 +450,9 @@ main {
 }
 
 .ohf-snr-pill {
-  display: inline-block;
+  position: absolute;
+  left: 0;
+  top: 0;
   font-family: var(--mono);
   font-size: 12px;
   font-weight: 700;
