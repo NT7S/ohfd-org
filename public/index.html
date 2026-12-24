@@ -5,16 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OHFD.ORG — Live Skimmer Directory, Telemetry &amp; WASM TX Hub</title>
   <meta name="description" content="Real-time QRSS-Plus style skimmer directory, live telemetry & Sub-Milliwatt Club leaderboard, and browser WASM audio generator for OHFD30/OHFD60/OHFD120 asynchronous deep-SNR HF beacons." />
+  <link rel="icon" type="image/png" href="/favicon.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <nav class="site-nav" aria-label="Primary">
-    <a class="site-brand" href="/" data-route="directory">OHFD.ORG <span class="pill">LIVE</span></a>
+    <a class="site-brand" href="/" data-route="directory">
+      <img src="/images/logo.webp" alt="" width="24" height="24" />
+      <span>OHFD.ORG</span>
+      <span class="pill">LIVE</span>
+    </a>
     <div class="nav-links">
       <a href="/" data-route="directory" class="active">Skimmer Directory</a>
       <a href="/tx/">TX Generator (WASM)</a>
       <a href="/spots" data-route="spots">Live Spots &amp; Sub-mW</a>
       <a href="/start" data-route="start">Quickstart &amp; Dials</a>
+      <a href="https://ohf2800.org" target="_blank" rel="noopener">ohf2800.org &nearr;</a>
     </div>
     <div class="live-summary" id="nav-summary" title="Live skimmer status">
       <span class="dot online"></span><span>Loading...</span>
@@ -29,6 +35,7 @@
       </div>
       <div class="hero-actions">
         <a class="btn primary" href="/tx/">Try OHFD TX in Browser &rarr;</a>
+        <a class="btn" href="https://ohf2800.org" target="_blank" rel="noopener">open-hf-2800 Modem &nearr;</a>
         <a class="btn" href="https://pskreporter.info/pskmap.html?preset&amp;callsign=ZZZZZ&amp;mode=OHFD30&amp;timerange=86400" target="_blank" rel="noopener">PSKReporter Map</a>
         <a class="btn" href="https://aprs.fi/" target="_blank" rel="noopener">aprs.fi</a>
         <a class="btn" href="https://amateur.sondehub.org/" target="_blank" rel="noopener">SondeHub</a>
@@ -107,7 +114,7 @@
         <div class="grid-2">
           <div>
             <h3>Option A &mdash; Automatic Live Heartbeat (<code>ohfd-decode</code> / <code>open-hf-2800</code>)</h3>
-            <p class="small muted">Run the standalone <code>ohfd-decode</code> binary (included in <a href="https://github.com/NT7S/open-hf-2800/releases" target="_blank" rel="noopener">open-hf-2800 releases</a>) on your Raspberry Pi, Linux box, or SDR host and pipe mono USB audio into it from <code>kiwirecorder.py</code>, <code>rtl_fm</code>, or KA9Q-radio (<code>--udp ... --rtp</code>). Set <code>--dial</code> to the band&rsquo;s <strong>USB dial frequency</strong> (e.g. <code>14.085M</code> &mdash; OHFD sits at +2.6 kHz), <code>--rate</code> to match your audio stream (default <code>12000</code>), and <code>--rx-call</code> / <code>--rx-grid</code> to your real callsign and 4- or 6-char Maidenhead grid (no account or API key needed):</p>
+            <p class="small muted">Run the standalone <code>ohfd-decode</code> binary (included in <a href="https://ohf2800.org/download" target="_blank" rel="noopener">open-hf-2800 native downloads</a>) on your Raspberry Pi, Linux box, or SDR host and pipe mono USB audio into it from <code>kiwirecorder.py</code>, <code>rtl_fm</code>, or KA9Q-radio (<code>--udp ... --rtp</code>). Set <code>--dial</code> to the band&rsquo;s <strong>USB dial frequency</strong> (e.g. <code>14.085M</code> &mdash; OHFD sits at +2.6 kHz), <code>--rate</code> to match your audio stream (default <code>12000</code>), and <code>--rx-call</code> / <code>--rx-grid</code> to your real callsign and 4- or 6-char Maidenhead grid (no account or API key needed):</p>
             <pre class="code-block">kiwirecorder.py -s localhost -p 8073 \
   -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
 ohfd-decode --rate 12000 --format s16le --dial 14.085M \
@@ -212,12 +219,12 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
       <div class="card">
         <div class="card-header">
           <h2>Step 1 &mdash; Get <code>ohfd-decode</code> (or Desktop App)</h2>
-          <a class="btn tiny primary" href="https://github.com/NT7S/open-hf-2800/releases" target="_blank" rel="noopener">Download open-hf-2800 Releases &rarr;</a>
+          <a class="btn tiny primary" href="https://ohf2800.org/download" target="_blank" rel="noopener">Download open-hf-2800 (ohf2800.org) &rarr;</a>
         </div>
         <div class="grid-2">
           <div>
             <h3>Headless SDR Host (Pi / Linux / macOS / Windows)</h3>
-            <p class="small muted"><code>ohfd-decode</code> is a standalone native Rust CLI with zero soundcard, ALSA, serial, or GUI dependencies. Grab the prebuilt binary from the latest <a href="https://github.com/NT7S/open-hf-2800/releases" target="_blank" rel="noopener">open-hf-2800 release</a> (bundled in the Linux <code>.tar.gz</code> / <code>.deb</code> / <code>.AppImage</code>, Arch <code>.pkg.tar.zst</code>, macOS <code>.dmg</code> / <code>.tar.gz</code>, and Windows <code>.zip</code> / installer), or compile from source:</p>
+            <p class="small muted"><code>ohfd-decode</code> is a standalone native Rust CLI with zero soundcard, ALSA, serial, or GUI dependencies. Grab the prebuilt binary from <a href="https://ohf2800.org/download" target="_blank" rel="noopener">ohf2800.org/download</a> (bundled in the Linux <code>.tar.gz</code> / <code>.deb</code> / <code>.AppImage</code>, Arch <code>.pkg.tar.zst</code>, macOS <code>.dmg</code> / <code>.tar.gz</code>, and Windows <code>.zip</code> / installer), or compile from source:</p>
             <pre class="code-block">git clone https://github.com/NT7S/open-hf-2800.git
 cd open-hf-2800/native &amp;&amp; cargo build --release --locked -p ohf-decode
 # Quick offline check with a .wav from ohfd.org/tx/:
@@ -422,7 +429,7 @@ OHF_APRS_PASSCODE=12345  # only needed if you also pass --aprs</pre>
           <p><a class="btn tiny" href="https://github.com/etherkit/JTEncode/releases/tag/v1.6.0" target="_blank" rel="noopener">JTEncode v1.6.0 Release</a></p>
           <h3>3. Sundial &mdash; Clockless Solar Supercap MEPT</h3>
           <p class="small muted">ATtiny3226 + Si5351A + 25 MHz TCXO + solar cell + supercapacitor + optional BME280 weather sensor in a PETG enclosure. Wakes at dawn with no GPS or RTC and posts straight to <code>aprs.fi</code>.</p>
-          <p><a class="btn tiny" href="https://github.com/NT7S/open-hf-2800" target="_blank" rel="noopener">open-hf-2800 Project</a></p>
+          <p><a class="btn tiny" href="https://ohf2800.org" target="_blank" rel="noopener">ohf2800.org Project Site &nearr;</a> <a class="btn tiny" href="https://github.com/NT7S/open-hf-2800" target="_blank" rel="noopener">GitHub Repo</a></p>
         </div>
 
         <div class="card">
@@ -453,8 +460,10 @@ OHF_APRS_PASSCODE=12345  # only needed if you also pass --aprs</pre>
   </main>
 
   <footer>
-    <strong>OHFD.ORG</strong> &mdash; Community hub for <a href="https://ohf2800.org" target="_blank" rel="noopener">open-hf-2800</a> OHFD30 / OHFD60 / OHFD120 asynchronous weak-signal beacons &bull;
-    <a href="https://github.com/NT7S/open-hf-2800" target="_blank" rel="noopener">open-hf-2800</a> &bull;
+    <strong>OHFD.ORG</strong> &mdash; Community hub for <a href="https://ohf2800.org" target="_blank" rel="noopener">open-hf-2800 (ohf2800.org)</a> OHFD30 / OHFD60 / OHFD120 asynchronous weak-signal beacons &bull;
+    <a href="https://ohf2800.org/download" target="_blank" rel="noopener">Download</a> &bull;
+    <a href="https://ohf2800.org/frequencies" target="_blank" rel="noopener">Bandplans</a> &bull;
+    <a href="https://github.com/NT7S/open-hf-2800" target="_blank" rel="noopener">GitHub</a> &bull;
     <a href="https://github.com/NT7S/ohfd-org" target="_blank" rel="noopener">ohfd-org source</a> &bull;
     <a href="https://github.com/etherkit/JTEncode" target="_blank" rel="noopener">JTEncode</a>
   </footer>

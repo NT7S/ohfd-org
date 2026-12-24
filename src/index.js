@@ -577,6 +577,7 @@ function inferContentType(pathname) {
   if (lower.endsWith(".wasm")) return "application/wasm";
   if (lower.endsWith(".json")) return "application/json; charset=utf-8";
   if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".webp")) return "image/webp";
   if (lower.endsWith(".png")) return "image/png";
   if (lower.endsWith(".ico")) return "image/x-icon";
   if (lower.endsWith(".txt")) return "text/plain; charset=utf-8";
