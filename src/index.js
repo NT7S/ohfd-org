@@ -675,7 +675,7 @@ function withSecurityHeaders(response, pathname) {
       : "'self' 'unsafe-inline' https://cdn.jsdelivr.net";
     headers.set(
       "Content-Security-Policy",
-      `default-src 'self'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src 'self' data: https://*.basemaps.cartocdn.com; connect-src 'self'; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
+      `default-src 'self'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src 'self' data: https://server.arcgisonline.com; connect-src 'self'; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
     );
   }
   return new Response(response.body, {

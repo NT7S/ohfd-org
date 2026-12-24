@@ -13,10 +13,12 @@ import {
   snrColor,
 } from "./geodesic.js";
 
-const CARTO_DARK_URL = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
-const CARTO_ATTRIBUTION =
-  '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> ' +
-  '&copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>';
+const ESRI_DARK_BASE_URL =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}";
+const ESRI_DARK_REF_URL =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}";
+const ESRI_ATTRIBUTION =
+  'Tiles &copy; <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a> &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors';
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -78,10 +80,15 @@ export function createOhfdLeafletMap(container, opts = {}) {
     maxBoundsViscosity: 0.7,
   });
 
-  L.tileLayer(CARTO_DARK_URL, {
-    subdomains: "abcd",
-    maxZoom: 18,
-    attribution: CARTO_ATTRIBUTION,
+  L.tileLayer(ESRI_DARK_BASE_URL, {
+    maxZoom: 16,
+    attribution: ESRI_ATTRIBUTION,
+  }).addTo(map);
+
+  L.tileLayer(ESRI_DARK_REF_URL, {
+    maxZoom: 16,
+    opacity: 0.82,
+    attribution: "",
   }).addTo(map);
 
   // Custom pane order: tiles (200) < terminator (350) < arcs (420) < badges (550) < stations (620)

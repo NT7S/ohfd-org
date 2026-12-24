@@ -110,7 +110,7 @@ test("API: health, bands, canonical redirects, and CSP headers", async () => {
   assert.equal(await spotsPage.text(), "<html><body>ASSET:/</body></html>");
   assert.doesNotMatch(spotsPage.headers.get("Content-Security-Policy"), /wasm-unsafe-eval/);
   assert.match(spotsPage.headers.get("Content-Security-Policy"), /https:\/\/cdn\.jsdelivr\.net/);
-  assert.match(spotsPage.headers.get("Content-Security-Policy"), /https:\/\/\*\.basemaps\.cartocdn\.com/);
+  assert.match(spotsPage.headers.get("Content-Security-Policy"), /https:\/\/server\.arcgisonline\.com/);
 
   const health = await (await worker.fetch(new Request("https://ohfd.org/api/v1/health"), env)).json();
   assert.equal(health.ok, true);
