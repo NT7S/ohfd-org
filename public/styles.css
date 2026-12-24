@@ -350,6 +350,15 @@ main {
   align-items: center;
   gap: 0.35rem;
 }
+.swatch-night {
+  display: inline-block;
+  width: 16px;
+  height: 9px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #1b2d40 44%, rgba(245, 158, 11, 0.5) 50%, #070d15 56%);
+  border: 1px solid #2b4058;
+  flex-shrink: 0;
+}
 
 /* Tables */
 .table-scroll {

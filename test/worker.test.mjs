@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { classifyRegion, computeKmPerMw, distanceKm, gridToLatLon, normalizeGrid } from "../src/geo.js";
+import { buildTerminatorPaths, computeSolarPosition } from "../public/terminator.js";
 import worker from "../src/index.js";
 
 /**
@@ -308,4 +309,28 @@ test("API: spots ingestion, dedupe, Sub-Milliwatt leaderboard & cron pruning", a
   const after = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots"), env)).json();
   assert.equal(after.spots.length, 1);
   assert.equal(after.spots[0].tx_call, "NT7S");
+});
+
+test("terminator: solar subsolar point and SVG night/greyline paths across seasons", () => {
+  // Dec solstice 12:00 UTC: subsolar near Tropic of Capricorn & Greenwich meridian, North Pole in night
+  const winter = buildTerminatorPaths(new Date("2026-12-21T12:00:00Z"));
+  assert.ok(winter.subsolarLat < -23.0 && winter.subsolarLat > -23.6, `winter lat=${winter.subsolarLat}`);
+  assert.ok(Math.abs(winter.subsolarLon) < 2.0, `winter lon=${winter.subsolarLon}`);
+  assert.match(winter.nightPath, / -40 Z$/);
+  assert.doesNotMatch(winter.nightPath, /NaN|Infinity/);
+  assert.doesNotMatch(winter.linePath, /NaN|Infinity/);
+
+  // Jun solstice 12:00 UTC: subsolar near Tropic of Cancer, South Pole in night
+  const summer = buildTerminatorPaths(new Date("2026-06-21T12:00:00Z"));
+  assert.ok(summer.subsolarLat > 23.0 && summer.subsolarLat < 23.6, `summer lat=${summer.subsolarLat}`);
+  assert.ok(Math.abs(summer.subsolarLon) < 2.0, `summer lon=${summer.subsolarLon}`);
+  assert.match(summer.nightPath, / 540 Z$/);
+
+  // Vernal equinox 18:00 UTC: subsolar near equator & 90W (Americas noon)
+  const eq = computeSolarPosition(new Date("2026-03-20T18:00:00Z"));
+  assert.ok(Math.abs(eq.lat) < 0.6, `equinox lat=${eq.lat}`);
+  assert.ok(eq.lon > -93 && eq.lon < -87, `equinox lon=${eq.lon}`);
+  const eqPaths = buildTerminatorPaths(new Date("2026-03-20T18:00:00Z"));
+  assert.doesNotMatch(eqPaths.nightPath, /NaN|Infinity/);
+  assert.doesNotMatch(eqPaths.linePath, /NaN|Infinity/);
 });

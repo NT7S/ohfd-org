@@ -4,6 +4,7 @@
  */
 
 import { WORLD_LAND_D } from "./world-land.js";
+import { buildTerminatorPaths } from "./terminator.js";
 
 const state = {
   route: "directory",
@@ -99,7 +100,7 @@ function setRoute(route, pushState = false) {
   const subEl = document.getElementById("hero-sub");
   if (route === "directory") {
     titleEl.textContent = "OHFD Skimmer & Monitor Directory";
-    subEl.textContent = "Zero clock, zero GPS, zero NTP. See which bands have active OHFD30 / OHFD60 / OHFD120 ears on right now before firing up your 10 mW beacon.";
+    subEl.textContent = "Zero clock, zero GPS, zero NTP. See which bands have active OHFD30 / OHFD60 / OHFD120 ears on right now before firing up your MEPT or beacon.";
   } else if (route === "spots") {
     titleEl.textContent = "Live OHFD Telemetry & Sub-Milliwatt Club";
     subEl.textContent = "Real-time decoded OHFD30 / OHFD60 / OHFD120 beacons, solar weather telemetry, and the Sub-Milliwatt Club (≤ 0 dBm) km/mW leaderboard.";
@@ -119,6 +120,23 @@ function renderWorldMap(skimmers) {
 
   // Ocean background
   svg.appendChild(svgEl("rect", { x: 0, y: 0, width: 1000, height: 500, fill: "#09111b" }));
+
+  // Defs for clipped, softly feathered day/night terminator
+  const defs = svgEl("defs");
+  const clip = svgEl("clipPath", { id: "map-clip" });
+  clip.appendChild(svgEl("rect", { x: 0, y: 0, width: 1000, height: 500 }));
+  defs.appendChild(clip);
+
+  const blurFilter = svgEl("filter", {
+    id: "night-blur",
+    x: "-10%",
+    y: "-10%",
+    width: "120%",
+    height: "120%",
+  });
+  blurFilter.appendChild(svgEl("feGaussianBlur", { stdDeviation: 7.5 }));
+  defs.appendChild(blurFilter);
+  svg.appendChild(defs);
 
   // Maidenhead field grid (every 20 deg lon, 10 deg lat)
   const gridG = svgEl("g", { stroke: "#152233", "stroke-width": 0.7 });
@@ -147,6 +165,27 @@ function renderWorldMap(skimmers) {
     "stroke-linejoin": "round",
     "fill-rule": "evenodd",
   }));
+
+  // Subtle day/night terminator & twilight feather
+  const term = buildTerminatorPaths(new Date());
+  const termG = svgEl("g", {
+    "clip-path": "url(#map-clip)",
+    style: "pointer-events:none;",
+  });
+  termG.appendChild(svgEl("path", {
+    d: term.nightPath,
+    fill: "#02050a",
+    opacity: 0.45,
+    filter: "url(#night-blur)",
+  }));
+  termG.appendChild(svgEl("path", {
+    d: term.linePath,
+    fill: "none",
+    stroke: "#f59e0b",
+    "stroke-opacity": 0.22,
+    "stroke-width": 0.9,
+  }));
+  svg.appendChild(termG);
 
   // Skimmer markers
   const colorByStatus = {
@@ -263,6 +302,8 @@ function renderDirectory() {
   const capParts = [];
   capParts.push(state.selectedBand ? `Band: ${state.selectedBand}` : "All bands");
   if (state.selectedRegion !== "ALL") capParts.push(`Region: ${state.selectedRegion}`);
+  const utcNow = new Date().toISOString().slice(11, 16) + " UTC";
+  capParts.push(utcNow);
   document.getElementById("map-caption").textContent = capParts.join(" · ");
 
   renderWorldMap(visible);
