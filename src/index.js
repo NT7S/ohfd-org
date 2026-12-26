@@ -2,12 +2,16 @@
  * OHFD Live (ohfd.org) — Cloudflare Worker + D1 + Static Assets
  *
  * API Endpoints:
- *   GET  /api/v1/health     — Service liveness check
- *   GET  /api/v1/bands      — Canonical OHFD calling frequencies
- *   GET  /api/v1/skimmers   — Merged live (D1) + listed (static) QRSS-Plus skimmer directory
- *   POST /api/v1/heartbeat  — Opt-in 10-minute skimmer heartbeat from ohfd-decode / ohf-modemd
- *   GET  /api/v1/spots      — Recent decoded OHFD spots, telemetry cards & Sub-Milliwatt leaderboard
- *   POST /api/v1/spot       — Opt-in decoded OHFD spot ingestion with server-side dedupe & km/mW
+ *   GET  /api/v1/health              — Service liveness check
+ *   GET  /api/v1/bands               — Canonical OHFD calling frequencies
+ *   GET  /api/v1/skimmers            — Merged live (D1) + listed (static) QRSS-Plus skimmer directory
+ *   POST /api/v1/heartbeat           — Opt-in 10-minute skimmer heartbeat from ohfd-decode / ohf-modemd
+ *   GET  /api/v1/spots               — Recent decoded OHFD spots, telemetry cards & Sub-Milliwatt leaderboard
+ *   GET  /api/v1/spots.csv           — Flattened CSV telemetry export (Grafana / Pandas / Excel)
+ *   GET  /api/v1/station/:call/latest — Flat latest telemetry + station stats (Home Assistant / Grafana)
+ *   POST /api/v1/spot                — Opt-in decoded OHFD spot ingestion with server-side dedupe & km/mW
+ *   GET  /badge/:call.svg            — Live embeddable SVG telemetry status badge (QRZ / README / blog)
+ *   GET  /feed/:call.xml             — Atom 1.0 telemetry & spot feed (RSS / Home Assistant / ntfy)
  */
 
 import staticSkimmers from "../data/static_skimmers.json" with { type: "json" };
@@ -20,6 +24,13 @@ import {
   gridToLatLon,
   normalizeGrid,
 } from "./geo.js";
+import {
+  flattenSpot,
+  parseStationSelector,
+  renderAtomFeedXml,
+  renderSpotsCsv,
+  renderStationBadgeSvg,
+} from "./telemetry.js";
 import {
   readJsonBody,
   sha256Hex,
@@ -416,32 +427,80 @@ function resolveSpotCoords(grid, telemetry) {
   return null;
 }
 
+function mapSpotRow(r) {
+  const telemetry = safeJsonObject(r.telemetry_json);
+  const txPos = resolveSpotCoords(r.tx_grid, telemetry);
+  const rxPos = resolveSpotCoords(r.rx_grid, null);
+  return {
+    id: r.id,
+    ts: r.ts,
+    ts_utc: new Date(r.ts * 1000).toISOString(),
+    tx_call: r.tx_call,
+    tx_ssid: r.tx_ssid,
+    tx_grid: r.tx_grid,
+    tx_lat: txPos ? txPos.lat : null,
+    tx_lon: txPos ? txPos.lon : null,
+    tx_pwr_dbm: r.tx_pwr_dbm,
+    tier: r.tier,
+    schema_id: r.schema_id,
+    telemetry,
+    rx_call: r.rx_call,
+    rx_grid: r.rx_grid,
+    rx_lat: rxPos ? rxPos.lat : null,
+    rx_lon: rxPos ? rxPos.lon : null,
+    band: r.band,
+    freq_hz: r.freq_hz,
+    snr_db: r.snr_db,
+    distance_km: r.distance_km,
+    km_per_mw: r.km_per_mw,
+  };
+}
+
 /**
- * GET /api/v1/spots
+ * Shared filter validation + D1 query for /api/v1/spots and /api/v1/spots.csv.
  */
-async function handleGetSpots(url, env, nowSec) {
+async function queryFilteredSpots(url, env, nowSec, maxLimit = 500) {
   const band = url.searchParams.get("band")?.trim().toLowerCase() || "";
   const tier = url.searchParams.get("tier")?.trim().toUpperCase() || "";
   const callRaw = url.searchParams.get("call")?.trim().toUpperCase() || "";
+  const txCallRaw = url.searchParams.get("tx_call")?.trim().toUpperCase() || "";
+  const rxCallRaw = url.searchParams.get("rx_call")?.trim().toUpperCase() || "";
+  const schemaRaw = url.searchParams.get("schema");
   const sinceRaw = url.searchParams.get("since_sec");
   const submwOnly = url.searchParams.get("submw") === "1";
   const rawLimit = Number(url.searchParams.get("limit") || 100);
-  const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 300) : 100;
+  const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), maxLimit) : 100;
 
   if (band && !VALID_BAND_SET.has(band)) {
-    return jsonResponse({ ok: false, error: "Invalid band filter" }, 400);
+    return { ok: false, status: 400, error: "Invalid band filter" };
   }
   if (tier && !["OHFD30", "OHFD60", "OHFD120"].includes(tier)) {
-    return jsonResponse({ ok: false, error: "Invalid tier filter" }, 400);
+    return { ok: false, status: 400, error: "Invalid tier filter" };
   }
   if (callRaw && !/^[A-Z0-9/-]{1,16}$/.test(callRaw)) {
-    return jsonResponse({ ok: false, error: "Invalid callsign filter" }, 400);
+    return { ok: false, status: 400, error: "Invalid callsign filter" };
+  }
+  let txSel = null;
+  if (txCallRaw) {
+    txSel = parseStationSelector(txCallRaw);
+    if (!txSel) return { ok: false, status: 400, error: "Invalid tx_call filter" };
+  }
+  if (rxCallRaw && !/^[A-Z0-9/-]{2,16}$/.test(rxCallRaw)) {
+    return { ok: false, status: 400, error: "Invalid rx_call filter" };
+  }
+  let schemaId = null;
+  if (schemaRaw !== null && schemaRaw !== "") {
+    const parsedSchema = Number(schemaRaw);
+    if (!Number.isInteger(parsedSchema) || parsedSchema < 0 || parsedSchema > 7) {
+      return { ok: false, status: 400, error: "Invalid schema filter (0..7)" };
+    }
+    schemaId = parsedSchema;
   }
   let sinceSec = null;
   if (sinceRaw !== null && sinceRaw !== "") {
     const parsedSince = Number(sinceRaw);
     if (!Number.isInteger(parsedSince) || parsedSince < 60 || parsedSince > 30 * 86400) {
-      return jsonResponse({ ok: false, error: "Invalid since_sec filter (60..2592000)" }, 400);
+      return { ok: false, status: 400, error: "Invalid since_sec filter (60..2592000)" };
     }
     sinceSec = parsedSince;
   }
@@ -461,6 +520,22 @@ async function handleGetSpots(url, env, nowSec) {
     clauses.push("(tx_call LIKE ? OR rx_call LIKE ?)");
     binds.push(like, like);
   }
+  if (txSel) {
+    clauses.push("tx_call = ?");
+    binds.push(txSel.baseCall);
+    if (txSel.ssid !== null) {
+      clauses.push("tx_ssid = ?");
+      binds.push(txSel.ssid);
+    }
+  }
+  if (rxCallRaw) {
+    clauses.push("rx_call = ?");
+    binds.push(rxCallRaw);
+  }
+  if (schemaId !== null) {
+    clauses.push("schema_id = ?");
+    binds.push(schemaId);
+  }
   if (sinceSec !== null) {
     clauses.push("ts >= ?");
     binds.push(nowSec - sinceSec);
@@ -477,34 +552,17 @@ async function handleGetSpots(url, env, nowSec) {
     .bind(...binds, limit)
     .all();
 
-  const spots = (spotsRes.results || []).map((r) => {
-    const telemetry = safeJsonObject(r.telemetry_json);
-    const txPos = resolveSpotCoords(r.tx_grid, telemetry);
-    const rxPos = resolveSpotCoords(r.rx_grid, null);
-    return {
-      id: r.id,
-      ts: r.ts,
-      ts_utc: new Date(r.ts * 1000).toISOString(),
-      tx_call: r.tx_call,
-      tx_ssid: r.tx_ssid,
-      tx_grid: r.tx_grid,
-      tx_lat: txPos ? txPos.lat : null,
-      tx_lon: txPos ? txPos.lon : null,
-      tx_pwr_dbm: r.tx_pwr_dbm,
-      tier: r.tier,
-      schema_id: r.schema_id,
-      telemetry,
-      rx_call: r.rx_call,
-      rx_grid: r.rx_grid,
-      rx_lat: rxPos ? rxPos.lat : null,
-      rx_lon: rxPos ? rxPos.lon : null,
-      band: r.band,
-      freq_hz: r.freq_hz,
-      snr_db: r.snr_db,
-      distance_km: r.distance_km,
-      km_per_mw: r.km_per_mw,
-    };
-  });
+  const spots = (spotsRes.results || []).map(mapSpotRow);
+  return { ok: true, spots, txSel, callRaw };
+}
+
+/**
+ * GET /api/v1/spots
+ */
+async function handleGetSpots(url, env, nowSec) {
+  const q = await queryFilteredSpots(url, env, nowSec, 500);
+  if (!q.ok) return jsonResponse({ ok: false, error: q.error }, q.status);
+  const { spots } = q;
 
   // Sub-Milliwatt Club leaderboard (<= 0 dBm, last 30 days, best km/mW per TX+RX+band)
   const lbRes = await env.DB.prepare(
@@ -540,6 +598,190 @@ async function handleGetSpots(url, env, nowSec) {
     200,
     { "Cache-Control": "public, max-age=30" }
   );
+}
+
+/**
+ * GET /api/v1/spots.csv
+ */
+async function handleGetSpotsCsv(url, env, nowSec) {
+  const q = await queryFilteredSpots(url, env, nowSec, 1000);
+  if (!q.ok) return jsonResponse({ ok: false, error: q.error }, q.status);
+  const label = (q.txSel?.full || q.callRaw || "all").replace(/[^A-Z0-9_-]/g, "_").toLowerCase();
+  const csv = renderSpotsCsv(q.spots);
+  return new Response(csv, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `inline; filename="ohfd-${label}-spots.csv"`,
+      "Cache-Control": "public, max-age=30",
+      "X-Content-Type-Options": "nosniff",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+/**
+ * GET /api/v1/station/:call/latest
+ */
+async function handleGetStationLatest(rawCall, url, env, nowSec) {
+  const sel = parseStationSelector(rawCall);
+  if (!sel) {
+    return jsonResponse({ ok: false, error: "Invalid station callsign" }, 400);
+  }
+  const band = url.searchParams.get("band")?.trim().toLowerCase() || "";
+  if (band && !VALID_BAND_SET.has(band)) {
+    return jsonResponse({ ok: false, error: "Invalid band filter" }, 400);
+  }
+  const schemaRaw = url.searchParams.get("schema");
+  let schemaId = null;
+  if (schemaRaw !== null && schemaRaw !== "") {
+    const parsedSchema = Number(schemaRaw);
+    if (!Number.isInteger(parsedSchema) || parsedSchema < 0 || parsedSchema > 7) {
+      return jsonResponse({ ok: false, error: "Invalid schema filter (0..7)" }, 400);
+    }
+    schemaId = parsedSchema;
+  }
+
+  const baseClauses = ["tx_call = ?"];
+  const baseBinds = [sel.baseCall];
+  if (sel.ssid !== null) {
+    baseClauses.push("tx_ssid = ?");
+    baseBinds.push(sel.ssid);
+  }
+  const latestClauses = [...baseClauses];
+  const latestBinds = [...baseBinds];
+  if (band) {
+    latestClauses.push("band = ?");
+    latestBinds.push(band);
+  }
+  if (schemaId !== null) {
+    latestClauses.push("schema_id = ?");
+    latestBinds.push(schemaId);
+  }
+
+  const latestRow = await env.DB.prepare(
+    `SELECT id, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw ` +
+      `FROM spots WHERE ${latestClauses.join(" AND ")} ORDER BY ts DESC LIMIT 1`
+  )
+    .bind(...latestBinds)
+    .first();
+
+  const statsRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS spots_30d, ` +
+      `SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END) AS spots_24h, ` +
+      `COUNT(DISTINCT rx_call) AS skimmers_30d, ` +
+      `MAX(snr_db) AS best_snr_db, ` +
+      `MIN(snr_db) AS deepest_snr_db, ` +
+      `MAX(distance_km) AS max_distance_km, ` +
+      `MAX(km_per_mw) AS best_km_per_mw ` +
+      `FROM spots WHERE ${baseClauses.join(" AND ")}`
+  )
+    .bind(nowSec - 86400, ...baseBinds)
+    .first();
+
+  const distinctRes = await env.DB.prepare(
+    `SELECT DISTINCT schema_id, band FROM spots WHERE ${baseClauses.join(" AND ")} ORDER BY schema_id ASC`
+  )
+    .bind(...baseBinds)
+    .all();
+
+  const schemasSeen = [...new Set((distinctRes.results || []).map((r) => Number(r.schema_id)))].sort((a, b) => a - b);
+  const bandsSeen = [...new Set((distinctRes.results || []).map((r) => r.band).filter(Boolean))];
+
+  const mapped = latestRow ? mapSpotRow(latestRow) : null;
+  const flat = mapped ? flattenSpot(mapped) : null;
+
+  return jsonResponse(
+    {
+      ok: true,
+      found: Boolean(flat),
+      station: sel.full,
+      generated_at_utc: new Date(nowSec * 1000).toISOString(),
+      age_sec: mapped ? Math.max(0, nowSec - mapped.ts) : null,
+      latest: flat,
+      telemetry: mapped ? mapped.telemetry : null,
+      stats: {
+        spots_24h: Number(statsRow?.spots_24h) || 0,
+        spots_30d: Number(statsRow?.spots_30d) || 0,
+        skimmers_30d: Number(statsRow?.skimmers_30d) || 0,
+        best_snr_db: statsRow?.best_snr_db ?? null,
+        deepest_snr_db: statsRow?.deepest_snr_db ?? null,
+        max_distance_km: statsRow?.max_distance_km ?? null,
+        best_km_per_mw: statsRow?.best_km_per_mw ?? null,
+        schemas_seen: schemasSeen,
+        bands_seen: bandsSeen,
+      },
+    },
+    200,
+    { "Cache-Control": "public, max-age=15" }
+  );
+}
+
+/**
+ * GET /badge/:call.svg
+ */
+async function handleGetStationBadge(rawCall, env, nowSec) {
+  const sel = parseStationSelector(rawCall);
+  if (!sel) {
+    return jsonResponse({ ok: false, error: "Invalid station callsign" }, 400);
+  }
+  const clauses = ["tx_call = ?"];
+  const binds = [sel.baseCall];
+  if (sel.ssid !== null) {
+    clauses.push("tx_ssid = ?");
+    binds.push(sel.ssid);
+  }
+  const row = await env.DB.prepare(
+    `SELECT id, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw ` +
+      `FROM spots WHERE ${clauses.join(" AND ")} ORDER BY ts DESC LIMIT 1`
+  )
+    .bind(...binds)
+    .first();
+
+  const svg = renderStationBadgeSvg(sel.full, row ? mapSpotRow(row) : null, nowSec);
+  return new Response(svg, {
+    status: 200,
+    headers: {
+      "Content-Type": "image/svg+xml; charset=utf-8",
+      "Cache-Control": "public, max-age=60",
+      "X-Content-Type-Options": "nosniff",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+/**
+ * GET /feed/:call.xml
+ */
+async function handleGetStationFeed(rawCall, env, primaryHost, nowSec) {
+  const sel = parseStationSelector(rawCall);
+  if (!sel) {
+    return jsonResponse({ ok: false, error: "Invalid station callsign" }, 400);
+  }
+  const clauses = ["tx_call = ?"];
+  const binds = [sel.baseCall];
+  if (sel.ssid !== null) {
+    clauses.push("tx_ssid = ?");
+    binds.push(sel.ssid);
+  }
+  const res = await env.DB.prepare(
+    `SELECT id, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw ` +
+      `FROM spots WHERE ${clauses.join(" AND ")} ORDER BY ts DESC LIMIT 50`
+  )
+    .bind(...binds)
+    .all();
+
+  const spots = (res.results || []).map(mapSpotRow);
+  const xml = renderAtomFeedXml(sel.full, spots, primaryHost, nowSec);
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/atom+xml; charset=utf-8",
+      "Cache-Control": "public, max-age=60",
+      "X-Content-Type-Options": "nosniff",
+      ...CORS_HEADERS,
+    },
+  });
 }
 
 /**
@@ -731,8 +973,27 @@ export default {
         return await handleGetSpots(url, env, nowSec);
       }
 
+      if (url.pathname === "/api/v1/spots.csv" && request.method === "GET") {
+        return await handleGetSpotsCsv(url, env, nowSec);
+      }
+
+      const stationLatestMatch = url.pathname.match(/^\/api\/v1\/station\/([^/]+)\/latest\/?$/);
+      if (stationLatestMatch && request.method === "GET") {
+        return await handleGetStationLatest(stationLatestMatch[1], url, env, nowSec);
+      }
+
       if (url.pathname === "/api/v1/spot" && request.method === "POST") {
         return await handlePostSpot(request, env, nowSec);
+      }
+
+      const badgeMatch = url.pathname.match(/^\/(?:api\/v1\/)?badge\/([^/]+)\.svg$/);
+      if (badgeMatch && request.method === "GET") {
+        return await handleGetStationBadge(badgeMatch[1], env, nowSec);
+      }
+
+      const feedMatch = url.pathname.match(/^\/(?:api\/v1\/)?feed\/([^/]+)\.xml$/);
+      if (feedMatch && request.method === "GET") {
+        return await handleGetStationFeed(feedMatch[1], env, primaryHost, nowSec);
       }
 
       if (url.pathname.startsWith("/api/")) {
@@ -745,9 +1006,20 @@ export default {
         return Response.redirect(url.toString(), 301);
       }
 
-      // Serve SPA views (/spots, /start) from root index.html while preserving clean URLs
+      // Serve SPA views (/spots, /start, /s/:call, /station/:call) from root index.html while preserving clean URLs
       let assetReq = request;
-      if (url.pathname === "/spots" || url.pathname === "/spots/" || url.pathname === "/start" || url.pathname === "/start/") {
+      if (
+        url.pathname === "/spots" ||
+        url.pathname === "/spots/" ||
+        url.pathname === "/start" ||
+        url.pathname === "/start/" ||
+        url.pathname === "/s" ||
+        url.pathname === "/s/" ||
+        url.pathname.startsWith("/s/") ||
+        url.pathname === "/station" ||
+        url.pathname === "/station/" ||
+        url.pathname.startsWith("/station/")
+      ) {
         const indexUrl = new URL("/", url.origin);
         assetReq = new Request(indexUrl.toString(), { method: request.method, headers: request.headers });
       }

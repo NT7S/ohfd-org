@@ -20,6 +20,7 @@
       <a href="/" data-route="directory" class="active">Skimmer Directory</a>
       <a href="/tx/">TX Generator (WASM)</a>
       <a href="/spots" data-route="spots">Live Spots &amp; Sub-mW</a>
+      <a href="/s" data-route="station">Telemetry Hub</a>
       <a href="/start" data-route="start">Quickstart &amp; Dials</a>
       <a href="https://ohf2800.org" target="_blank" rel="noopener">ohf2800.org &nearr;</a>
     </div>
@@ -233,6 +234,11 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
         </div>
         <div id="submw-container"></div>
       </div>
+    </section>
+
+    <!-- ==================== VIEW 2B: STATION TELEMETRY HUB ==================== -->
+    <section id="view-station" class="view">
+      <div id="station-root"></div>
     </section>
 
     <!-- ==================== VIEW 3: QUICKSTART & DIALS ==================== -->
@@ -492,20 +498,19 @@ OHF_APRS_PASSCODE=12345  # only needed if you also pass --aprs</pre>
         </div>
 
         <div class="card">
-          <h2>Public Directory API (JSON)</h2>
-          <p class="small muted">Base URL: <code>https://ohfd.org/api/v1/*</code> &mdash; no API key required. Rate-limited per callsign (1 heartbeat / 4 min) and per IP.</p>
-          <h3><code>POST /api/v1/heartbeat</code></h3>
-          <pre class="code-block">{
-  "callsign": "NT7S",
-  "grid": "CN85kc",
-  "bands": ["20m", "30m", "40m"],
-  "software": "ohfd-decode 0.6.1",
-  "rig": "KiwiSDR",
-  "antenna": "EFHW 40-10m",
-  "web_url": "https://ohfd.org",
-  "spots_24h": 12
-}</pre>
-          <h3 style="margin-top:0.9rem;"><code>POST /api/v1/spot</code></h3>
+          <h2>Public Telemetry &amp; Directory API (JSON / CSV / RSS / SVG)</h2>
+          <p class="small muted">Base URL: <code>https://ohfd.org</code> &mdash; CORS enabled, zero API key required. Rate-limited per callsign (1 heartbeat / 4 min) and per IP.</p>
+          <h3>Read Telemetry (Home Assistant, Grafana, Scripts, Badges)</h3>
+          <pre class="code-block"># Flat latest telemetry + station stats (Home Assistant REST)
+GET /api/v1/station/&lt;CALL&gt;/latest
+
+# Flattened CSV history (Grafana Infinity / Pandas / Excel)
+GET /api/v1/spots.csv?tx_call=&lt;CALL&gt;&amp;since_sec=604800
+
+# Live embeddable SVG badge (QRZ.com / README) &amp; Atom feed
+GET /badge/&lt;CALL&gt;.svg
+GET /feed/&lt;CALL&gt;.xml</pre>
+          <h3 style="margin-top:0.9rem;"><code>POST /api/v1/heartbeat</code> &amp; <code>POST /api/v1/spot</code></h3>
           <pre class="code-block">{
   "tx_call": "NT7S", "tx_ssid": 2, "tx_grid": "CN85kc",
   "tx_pwr_dbm": -10, "tier": "OHFD30", "schema_id": 2,

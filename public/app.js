@@ -13,9 +13,11 @@ import {
   snrColor,
 } from "./geodesic.js";
 import { SpotsMapController } from "./spots-map.js";
+import { StationViewController } from "./station-view.js";
 
 const state = {
   route: "directory",
+  stationCall: "",
   selectedBand: "",
   selectedRegion: "ALL",
   skimmerData: null,
@@ -27,6 +29,7 @@ const state = {
 };
 
 let spotsMap = null;
+let stationView = null;
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -84,23 +87,47 @@ function aprsFiUrl(callsign) {
 
 /* ==================== ROUTING ==================== */
 
-function routeFromPath(pathname) {
-  if (pathname === "/spots" || pathname === "/spots/") return "spots";
-  if (pathname === "/start" || pathname === "/start/") return "start";
-  return "directory";
+function parsePathRoute(pathname) {
+  if (pathname === "/spots" || pathname === "/spots/") {
+    return { route: "spots", stationCall: "" };
+  }
+  if (pathname === "/start" || pathname === "/start/") {
+    return { route: "start", stationCall: "" };
+  }
+  if (pathname === "/s" || pathname === "/s/" || pathname === "/station" || pathname === "/station/") {
+    return { route: "station", stationCall: "" };
+  }
+  const stMatch = pathname.match(/^\/(?:s|station)\/([^/]+)\/?$/);
+  if (stMatch) {
+    let decoded = "";
+    try {
+      decoded = decodeURIComponent(stMatch[1]).trim().toUpperCase();
+    } catch {
+      decoded = "";
+    }
+    return { route: "station", stationCall: decoded };
+  }
+  return { route: "directory", stationCall: "" };
 }
 
-function setRoute(route, pushState = false, hashId = "") {
+function setRoute(route, pushState = false, hashId = "", stationCall = "") {
   state.route = route;
+  state.stationCall = route === "station" ? (stationCall || "").trim().toUpperCase() : "";
+
   if (pushState) {
-    const path = route === "directory" ? "/" : `/${route}`;
+    let path = "/";
+    if (route === "spots" || route === "start") {
+      path = `/${route}`;
+    } else if (route === "station") {
+      path = state.stationCall ? `/s/${encodeURIComponent(state.stationCall)}` : "/s";
+    }
     const full = hashId ? `${path}#${hashId}` : path;
     if (window.location.pathname + window.location.hash !== full) {
-      history.pushState({ route }, "", full);
+      history.pushState({ route, stationCall: state.stationCall }, "", full);
     }
   }
 
-  for (const id of ["directory", "spots", "start"]) {
+  for (const id of ["directory", "spots", "station", "start"]) {
     document.getElementById(`view-${id}`).classList.toggle("active", id === route);
   }
   for (const a of document.querySelectorAll(".nav-links a[data-route]")) {
@@ -112,14 +139,28 @@ function setRoute(route, pushState = false, hashId = "") {
   if (route === "directory") {
     titleEl.textContent = "OHFD Skimmer & Monitor Directory";
     subEl.textContent = "Zero clock, zero GPS, zero NTP. See which bands have active OHFD30 / OHFD60 / OHFD120 ears on right now before firing up your MEPT or beacon.";
+    document.title = "OHFD.ORG — Live Skimmer Directory, Telemetry & WASM TX Hub";
   } else if (route === "spots") {
     titleEl.textContent = "Live OHFD Telemetry & Sub-Milliwatt Club";
     subEl.textContent = "Real-time decoded OHFD30 / OHFD60 / OHFD120 beacons, solar weather telemetry, and the Sub-Milliwatt Club (≤ 0 dBm) km/mW leaderboard.";
+    document.title = "Live Spots & Sub-mW Club — OHFD.ORG";
     if (spotsMap) spotsMap.invalidateAndRefit();
     if (!state.spotsData) loadSpots(true);
+  } else if (route === "station") {
+    titleEl.textContent = state.stationCall
+      ? `${state.stationCall} — Live OHFD Telemetry`
+      : "OHFD Station Telemetry Hub";
+    subEl.textContent = state.stationCall
+      ? "Live decoded HF telemetry curves, sensor readouts, Home Assistant & Grafana feeds, CSV export, and embeddable SVG status badge."
+      : "Live sensor dashboards, Home Assistant / Grafana feeds, CSV exports, Atom RSS feeds, and QRZ badges for every active OHFD transmitter.";
+    document.title = state.stationCall
+      ? `${state.stationCall} Telemetry — OHFD.ORG`
+      : "Telemetry Hub — OHFD.ORG";
+    if (stationView) stationView.open(state.stationCall);
   } else {
     titleEl.textContent = "OHFD Quickstart & Calling Frequencies";
     subEl.textContent = "Get a skimmer on the air in 10 minutes, submit a static directory PR, or build a clockless solar HF MEPT with Etherkit JTEncode v1.6.0.";
+    document.title = "Quickstart & Dials — OHFD.ORG";
   }
 
   if (pushState) {
@@ -527,10 +568,22 @@ function renderSpots(refit = false) {
         el("th", { text: "Skimmer" }),
         el("th", { text: "UTC" }),
       ])),
-      el("tbody", {}, data.submw_leaderboard.map((r, idx) =>
-        el("tr", {}, [
+      el("tbody", {}, data.submw_leaderboard.map((r, idx) => {
+        const txFull = `${r.tx_call}${r.tx_ssid ? `-${r.tx_ssid}` : ""}`;
+        const callLink = el("a", {
+          href: `/s/${encodeURIComponent(txFull)}`,
+          class: "call-link",
+          title: `Open live telemetry hub for ${txFull}`,
+          text: txFull,
+          onclick: (ev) => {
+            if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+            ev.preventDefault();
+            setRoute("station", true, "", txFull);
+          },
+        });
+        return el("tr", {}, [
           el("td", { class: "mono", text: String(idx + 1) }),
-          el("td", { class: "mono", style: "font-weight:700;" }, `${r.tx_call}${r.tx_ssid ? `-${r.tx_ssid}` : ""} (${r.tx_grid || "—"})`),
+          el("td", { class: "mono", style: "font-weight:700;" }, [callLink, ` (${r.tx_grid || "—"})`]),
           el("td", { class: "mono", text: formatPower(r.tx_pwr_dbm) }),
           el("td", { class: "mono", text: `${r.distance_km} km` }),
           el("td", { class: "mono", style: "color:var(--ok);font-weight:700;", text: Number(r.km_per_mw).toLocaleString() }),
@@ -538,8 +591,8 @@ function renderSpots(refit = false) {
           el("td", { class: "mono", text: `${r.snr_db > 0 ? "+" : ""}${r.snr_db} dB` }),
           el("td", { class: "mono", text: `${r.rx_call} (${r.rx_grid})` }),
           el("td", { class: "mono small muted", text: formatUtcShort(r.ts) }),
-        ])
-      )),
+        ]);
+      })),
     ]);
     submwEl.appendChild(el("div", { class: "table-scroll" }, tbl));
   }
@@ -580,6 +633,18 @@ function renderSpots(refit = false) {
         class: "legend-swatch",
         style: `background:${bandColor(s.band)};margin-right:0.35rem;vertical-align:middle;`,
       });
+      const txCallLink = el("a", {
+        href: `/s/${encodeURIComponent(txFull)}`,
+        class: "call-link",
+        title: `Open live telemetry & charts for ${txFull}`,
+        text: txFull,
+        onclick: (ev) => {
+          ev.stopPropagation();
+          if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+          ev.preventDefault();
+          setRoute("station", true, "", txFull);
+        },
+      });
       return el("tr", {
         class: `spot-row${isHi ? " selected" : ""}`,
         onclick: () => {
@@ -590,7 +655,7 @@ function renderSpots(refit = false) {
         },
       }, [
         el("td", { class: "mono small muted", text: formatUtcShort(s.ts) }),
-        el("td", { class: "mono", style: "font-weight:700;" }, `${txFull} ${s.tx_grid ? `(${s.tx_grid})` : "(NO_FIX)"}`),
+        el("td", { class: "mono", style: "font-weight:700;" }, [txCallLink, ` ${s.tx_grid ? `(${s.tx_grid})` : "(NO_FIX)"}`]),
         el("td", { class: "mono small", text: formatPower(s.tx_pwr_dbm) }),
         el("td", { class: "mono small" }, [bandDot, `${s.tier} · ${s.band}`]),
         el("td", { class: "mono", style: `color:${snrColor(s.snr_db)};font-weight:600;`, text: `${s.snr_db > 0 ? "+" : ""}${s.snr_db} dB` }),
@@ -694,7 +759,20 @@ function init() {
     });
   }
   window.addEventListener("popstate", () => {
-    setRoute(routeFromPath(window.location.pathname), false);
+    const parsed = parsePathRoute(window.location.pathname);
+    setRoute(parsed.route, false, "", parsed.stationCall);
+  });
+
+  stationView = new StationViewController(document.getElementById("station-root"), {
+    onNavigateStation: (call) => {
+      setRoute("station", true, "", call);
+    },
+    onNavigateSpots: (call) => {
+      const input = document.getElementById("spot-call-filter");
+      if (input) input.value = call || "";
+      setRoute("spots", true);
+      loadSpots(true);
+    },
   });
 
   // Band & region filters
@@ -772,12 +850,14 @@ function init() {
     if (spotsMap) spotsMap.resetToWorld();
   });
 
-  setRoute(routeFromPath(window.location.pathname), false);
+  const initial = parsePathRoute(window.location.pathname);
+  setRoute(initial.route, false, "", initial.stationCall);
   loadSkimmers();
   setInterval(() => {
     if (document.visibilityState === "visible") {
       loadSkimmers();
       if (state.route === "spots") loadSpots(false);
+      if (state.route === "station" && stationView) stationView.refreshIfActive();
     }
   }, 60000);
 }

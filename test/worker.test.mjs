@@ -13,6 +13,12 @@ import {
   computeFitViewBox,
   snrColor,
 } from "../public/geodesic.js";
+import {
+  decodeAlarmFlags,
+  decodeCapsFlags,
+  flattenSpot,
+  parseStationSelector,
+} from "../src/telemetry.js";
 import worker from "../src/index.js";
 
 /**
@@ -331,6 +337,149 @@ test("API: spots ingestion, dedupe, Sub-Milliwatt leaderboard & cron pruning", a
   const after = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots"), env)).json();
   assert.equal(after.spots.length, 1);
   assert.equal(after.spots[0].tx_call, "NT7S");
+});
+
+test("Telemetry Hub: station latest API, CSV export, SVG badge, Atom feed, SPA routes & bitmasks", async () => {
+  // Bitmask decoders match ohf-proto::beacon_caps and ohf-phy::deep_snr Schema 2 alarms
+  assert.deepEqual(decodeCapsFlags(0x41), ["QRP", "WIDE"]);
+  assert.deepEqual(decodeCapsFlags(0xFF), ["QRP", "POTA", "SOTA", "IGATE", "BBS", "WINLINK", "WIDE", "SPOTTER"]);
+  assert.deepEqual(decodeAlarmFlags(0x03), ["MAINS_OK", "SOLAR_CHG"]);
+  assert.deepEqual(parseStationSelector("nt7s-2"), { baseCall: "NT7S", ssid: 2, full: "NT7S-2" });
+  assert.deepEqual(parseStationSelector("NT7S"), { baseCall: "NT7S", ssid: null, full: "NT7S" });
+  assert.equal(parseStationSelector("BAD CALL!"), null);
+
+  const db = createMockD1();
+  const env = createEnv(db);
+
+  // Ingest a Schema 2 Weather spot (NT7S-2) and a Schema 0 Beacon+Tag+Caps spot (NT7S)
+  const wxSpot = {
+    tx_call: "NT7S",
+    tx_ssid: 2,
+    tx_grid: "CN85kb",
+    tx_pwr_dbm: 10,
+    tier: "OHFD60",
+    schema_id: 2,
+    telemetry: {
+      voltage_v: 4.9,
+      temp_c: 15,
+      pressure_hpa: 1018,
+      humidity_pct: 58,
+      wind_kt: 4,
+      alarm_flags: 0x03,
+    },
+    rx_call: "AA7US",
+    rx_grid: "DM41um",
+    freq_hz: 14087600,
+    snr_db: -23.5,
+  };
+  const tagSpot = {
+    tx_call: "NT7S",
+    tx_ssid: 0,
+    tx_grid: "CN85kb",
+    tx_pwr_dbm: 27,
+    tier: "OHFD120",
+    schema_id: 0,
+    telemetry: { tag: "WOO!", caps: 0x41 },
+    rx_call: "AA7US",
+    rx_grid: "DM41um",
+    freq_hz: 14087600,
+    snr_db: -26.0,
+  };
+
+  const r1 = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+      body: JSON.stringify(wxSpot),
+    }),
+    env
+  );
+  assert.equal(r1.status, 201);
+
+  const r2 = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+      body: JSON.stringify(tagSpot),
+    }),
+    env
+  );
+  assert.equal(r2.status, 201);
+
+  // GET /api/v1/station/NT7S-2/latest returns flat weather telemetry + stats
+  const latestRes = await worker.fetch(new Request("https://ohfd.org/api/v1/station/NT7S-2/latest"), env);
+  assert.equal(latestRes.status, 200);
+  const latestJson = await latestRes.json();
+  assert.equal(latestJson.ok, true);
+  assert.equal(latestJson.found, true);
+  assert.equal(latestJson.station, "NT7S-2");
+  assert.equal(latestJson.latest.temp_c, 15);
+  assert.equal(latestJson.latest.temp_f, 59);
+  assert.equal(latestJson.latest.pressure_hpa, 1018);
+  assert.equal(latestJson.latest.humidity_pct, 58);
+  assert.equal(latestJson.latest.voltage_v, 4.9);
+  assert.deepEqual(latestJson.latest.alarms, ["MAINS_OK", "SOLAR_CHG"]);
+  assert.equal(latestJson.stats.spots_24h, 1);
+  assert.equal(latestJson.stats.skimmers_30d, 1);
+
+  // Unknown station returns 200 { found: false } (Home Assistant friendly)
+  const missingRes = await (await worker.fetch(new Request("https://ohfd.org/api/v1/station/W1AW/latest"), env)).json();
+  assert.equal(missingRes.ok, true);
+  assert.equal(missingRes.found, false);
+  assert.equal(missingRes.latest, null);
+
+  // Filtered spots with tx_call & schema
+  const wxOnly = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots?tx_call=NT7S&schema=2"), env)).json();
+  assert.equal(wxOnly.spots.length, 1);
+  assert.equal(wxOnly.spots[0].tx_ssid, 2);
+
+  // CSV export returns flattened telemetry columns + CORS
+  const csvRes = await worker.fetch(new Request("https://ohfd.org/api/v1/spots.csv?tx_call=NT7S-2"), env);
+  assert.equal(csvRes.status, 200);
+  assert.match(csvRes.headers.get("Content-Type"), /^text\/csv/);
+  assert.equal(csvRes.headers.get("Access-Control-Allow-Origin"), "*");
+  const csvText = await csvRes.text();
+  const csvLines = csvText.trim().split("\n");
+  assert.equal(csvLines.length, 2);
+  assert.match(csvLines[0], /^ts_utc,ts,tx_call,.*temp_c,temp_f,pressure_hpa/);
+  assert.match(csvLines[1], /,NT7S,2,CN85kb,10,OHFD60,20m,.*,15,59,1018,58,4\.9,4,/);
+
+  // Dynamic SVG badge for weather station and quiet station
+  const badgeRes = await worker.fetch(new Request("https://ohfd.org/badge/NT7S-2.svg"), env);
+  assert.equal(badgeRes.status, 200);
+  assert.match(badgeRes.headers.get("Content-Type"), /^image\/svg\+xml/);
+  const badgeSvg = await badgeRes.text();
+  assert.match(badgeSvg, /^<svg /);
+  assert.match(badgeSvg, /OHFD · NT7S-2/);
+  assert.match(badgeSvg, /15°C · 1018 hPa · 58% · 4\.9V/);
+  assert.match(badgeSvg, /-23\.5 dB via AA7US/);
+
+  const emptyBadge = await (await worker.fetch(new Request("https://ohfd.org/badge/W1AW.svg"), env)).text();
+  assert.match(emptyBadge, /no spots \(30d\)/);
+
+  // Atom 1.0 RSS feed
+  const feedRes = await worker.fetch(new Request("https://ohfd.org/feed/NT7S.xml"), env);
+  assert.equal(feedRes.status, 200);
+  assert.match(feedRes.headers.get("Content-Type"), /^application\/atom\+xml/);
+  const feedXml = await feedRes.text();
+  assert.match(feedXml, /<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom">/);
+  assert.match(feedXml, /OHFD Telemetry — NT7S/);
+  assert.match(feedXml, /&quot;WOO!&quot;/);
+
+  // SPA routes (/s, /s/NT7S, /station/NT7S-2) serve root index.html
+  for (const p of ["/s", "/s/NT7S", "/station/NT7S-2"]) {
+    const r = await worker.fetch(new Request(`https://ohfd.org${p}`), env);
+    assert.equal(r.status, 200, `Expected 200 for ${p}`);
+    assert.equal(await r.text(), "<html><body>ASSET:/</body></html>");
+    assert.match(r.headers.get("Content-Security-Policy"), /default-src 'self'/);
+  }
+
+  // flattenSpot exposes caps_list for Schema 0
+  const s0List = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots?tx_call=NT7S-0&schema=0"), env)).json();
+  assert.equal(s0List.spots.length, 1);
+  const flat0 = flattenSpot(s0List.spots[0]);
+  assert.deepEqual(flat0.caps_list, ["QRP", "WIDE"]);
+  assert.equal(flat0.tag, "WOO!");
 });
 
 test("terminator: solar subsolar point and SVG night/greyline paths across seasons", () => {

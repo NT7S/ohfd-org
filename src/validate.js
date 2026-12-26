@@ -232,13 +232,20 @@ function sanitizeTelemetry(raw) {
     ["speed_kt", 0, 300],
     ["course_deg", 0, 360],
     ["alarm_flags", 0, 63],
+    ["caps", 0, 255],
+    ["digital_bits", 0, 63],
+    ["status_bits", 0, 3],
     ["category", 0, 15],
+    ["lat", -90, 90],
+    ["lon", -180, 180],
   ];
   for (const [key, min, max] of numFields) {
     if (raw[key] !== undefined && raw[key] !== null) {
       const n = Number(raw[key]);
       if (Number.isFinite(n) && n >= min && n <= max) {
-        out[key] = Math.round(n * 100) / 100;
+        out[key] = key === "lat" || key === "lon"
+          ? Math.round(n * 1e4) / 1e4
+          : Math.round(n * 100) / 100;
       }
     }
   }
@@ -249,6 +256,9 @@ function sanitizeTelemetry(raw) {
   if (typeof raw.text === "string") {
     const t = cleanText(raw.text, 24);
     if (t) out.text = t;
+  }
+  if (typeof raw.bits38 === "string" && /^[0-9a-fA-F]{1,12}$/.test(raw.bits38.trim())) {
+    out.bits38 = raw.bits38.trim().toLowerCase();
   }
   if (typeof raw.gps_live === "boolean") {
     out.gps_live = raw.gps_live;
