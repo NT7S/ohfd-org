@@ -190,7 +190,7 @@ function buildTimeSeriesChart({
   const yOf = (v) => padT + (1 - (v - yMin) / (yMax - yMin)) * plotH;
 
   const wrap = el("div", { class: "chart-card" });
-  const latestPt = allPts[allPts.length - 1];
+  const latestPt = allPts.reduce((a, b) => (b.ts >= a.ts ? b : a), allPts[0]);
   const latestStr = seriesList
     ? `${allPts.length} pts`
     : `${latestPt.value}${unit ? ` ${unit}` : ""}`;

@@ -261,17 +261,18 @@
     .nav-links {
       justify-self: center;
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       align-items: center;
-      gap: 0.35rem;
+      gap: 0.25rem;
     }
     .nav-links a {
       text-decoration: none;
       color: var(--muted);
-      font-size: 0.86rem;
-      padding: 0.35rem 0.72rem;
+      font-size: 0.83rem;
+      padding: 0.34rem 0.62rem;
       border-radius: 6px;
       border: 1px solid transparent;
+      white-space: nowrap;
     }
     .nav-links a:hover { color: var(--text); background: var(--panel); }
     .nav-links a.active {
@@ -316,11 +317,11 @@
       <span class="pill">LIVE</span>
     </a>
     <div class="nav-links">
-      <a href="/">Skimmer Directory</a>
-      <a href="/tx/" class="active">TX Generator (WASM)</a>
-      <a href="/spots">Live Spots &amp; Sub-mW</a>
-      <a href="/s">Telemetry Hub</a>
-      <a href="/start">Quickstart &amp; Dials</a>
+      <a href="/">Skimmers</a>
+      <a href="/tx/" class="active">TX Generator</a>
+      <a href="/spots">Live Spots</a>
+      <a href="/s">Telemetry</a>
+      <a href="/start">Quickstart</a>
       <a href="https://ohf2800.org" target="_blank" rel="noopener">ohf2800.org &nearr;</a>
     </div>
     <div class="live-summary" id="nav-summary" title="Live skimmer status">
