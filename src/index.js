@@ -516,9 +516,15 @@ async function queryFilteredSpots(url, env, nowSec, maxLimit = 500) {
     binds.push(tier);
   }
   if (callRaw) {
-    const like = `${callRaw}%`;
-    clauses.push("(tx_call LIKE ? OR rx_call LIKE ?)");
-    binds.push(like, like);
+    const callSel = parseStationSelector(callRaw);
+    if (callSel && callSel.ssid !== null) {
+      clauses.push("((tx_call = ? AND tx_ssid = ?) OR rx_call LIKE ?)");
+      binds.push(callSel.baseCall, callSel.ssid, `${callRaw}%`);
+    } else {
+      const like = `${callRaw}%`;
+      clauses.push("(tx_call LIKE ? OR rx_call LIKE ?)");
+      binds.push(like, like);
+    }
   }
   if (txSel) {
     clauses.push("tx_call = ?");

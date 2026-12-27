@@ -442,6 +442,13 @@ test("Telemetry Hub: station latest API, CSV export, SVG badge, Atom feed, SPA r
   assert.equal(wxOnly.spots.length, 1);
   assert.equal(wxOnly.spots[0].tx_ssid, 2);
 
+  // SSID-qualified ?call=NT7S-2 filter (used by Telemetry Hub "Propagation Map" button)
+  const callSsid = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots?call=NT7S-2"), env)).json();
+  assert.equal(callSsid.spots.length, 1);
+  assert.equal(callSsid.spots[0].tx_call, "NT7S");
+  assert.equal(callSsid.spots[0].tx_ssid, 2);
+  assert.equal(callSsid.map_spots.length, 1);
+
   // CSV export returns flattened telemetry columns + CORS
   const csvRes = await worker.fetch(new Request("https://ohfd.org/api/v1/spots.csv?tx_call=NT7S-2"), env);
   assert.equal(csvRes.status, 200);
