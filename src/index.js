@@ -553,7 +553,10 @@ async function queryFilteredSpots(url, env, nowSec, maxLimit = 500) {
     .all();
 
   const spots = (spotsRes.results || []).map(mapSpotRow);
-  return { ok: true, spots, txSel, callRaw, where, binds };
+  const isUnfiltered24h = Boolean(
+    !band && !tier && !callRaw && !txSel && !rxCallRaw && schemaId === null && !submwOnly && sinceSec === 86400
+  );
+  return { ok: true, spots, txSel, callRaw, where, binds, isUnfiltered24h };
 }
 
 /**
@@ -562,7 +565,7 @@ async function queryFilteredSpots(url, env, nowSec, maxLimit = 500) {
 async function handleGetSpots(url, env, nowSec) {
   const q = await queryFilteredSpots(url, env, nowSec, 500);
   if (!q.ok) return jsonResponse({ ok: false, error: q.error }, q.status);
-  const { spots, where, binds } = q;
+  const { spots, where, binds, isUnfiltered24h } = q;
 
   // Full-window deduplicated propagation paths (1 row per TX+SSID+RX+band) so busy
   // stations never evict rarer DX paths (e.g. polar hops) from the map behind LIMIT.
@@ -583,9 +586,15 @@ async function handleGetSpots(url, env, nowSec) {
     best_snr_db: r.best_snr_db !== undefined && r.best_snr_db !== null ? Number(r.best_snr_db) : r.snr_db,
   }));
 
-  const countStmt = env.DB.prepare(`SELECT COUNT(*) AS total_matching FROM spots ${where}`);
-  const countRow = await (binds.length ? countStmt.bind(...binds) : countStmt).first();
-  const totalMatching = Number(countRow?.total_matching) || spots.length;
+  // Derive total_matching directly from mapSpots when under the 500-path cap (saves a full D1 scan)
+  let totalMatching;
+  if (mapSpots.length < 500) {
+    totalMatching = mapSpots.reduce((acc, s) => acc + (s.path_count || 1), 0);
+  } else {
+    const countStmt = env.DB.prepare(`SELECT COUNT(*) AS total_matching FROM spots ${where}`);
+    const countRow = await (binds.length ? countStmt.bind(...binds) : countStmt).first();
+    totalMatching = Number(countRow?.total_matching) || spots.length;
+  }
 
   // Sub-Milliwatt Club leaderboard (<= 0 dBm, last 30 days, best km/mW per TX+RX+band)
   const lbRes = await env.DB.prepare(
@@ -599,22 +608,33 @@ async function handleGetSpots(url, env, nowSec) {
     ts_utc: new Date(r.ts * 1000).toISOString(),
   }));
 
-  const statsRow = await env.DB.prepare(
-    "SELECT COUNT(*) AS spots_24h, COUNT(DISTINCT tx_call) AS tx_24h, COUNT(DISTINCT rx_call) AS rx_24h " +
-      "FROM spots WHERE ts >= ?"
-  )
-    .bind(nowSec - 86400)
-    .first();
+  // Reuse mapSpots for 24h summary on the default unfiltered 24h view (saves another D1 scan)
+  let stats24h;
+  if (isUnfiltered24h && mapSpots.length < 500) {
+    stats24h = {
+      spots: totalMatching,
+      unique_tx: new Set(mapSpots.map((s) => s.tx_call)).size,
+      unique_rx: new Set(mapSpots.map((s) => s.rx_call)).size,
+    };
+  } else {
+    const statsRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS spots_24h, COUNT(DISTINCT tx_call) AS tx_24h, COUNT(DISTINCT rx_call) AS rx_24h " +
+        "FROM spots WHERE ts >= ?"
+    )
+      .bind(nowSec - 86400)
+      .first();
+    stats24h = {
+      spots: Number(statsRow?.spots_24h) || 0,
+      unique_tx: Number(statsRow?.tx_24h) || 0,
+      unique_rx: Number(statsRow?.rx_24h) || 0,
+    };
+  }
 
   return jsonResponse(
     {
       ok: true,
       generated_at_utc: new Date(nowSec * 1000).toISOString(),
-      stats_24h: {
-        spots: Number(statsRow?.spots_24h) || 0,
-        unique_tx: Number(statsRow?.tx_24h) || 0,
-        unique_rx: Number(statsRow?.rx_24h) || 0,
-      },
+      stats_24h: stats24h,
       total_matching: totalMatching,
       spots,
       map_spots: mapSpots,
@@ -962,8 +982,53 @@ function withSecurityHeaders(response, pathname) {
   });
 }
 
+/**
+ * Cloudflare Edge Cache wrapper (caches.default) for read-only D1 endpoints.
+ * Dramatically reduces D1 row reads under concurrent browser polling while
+ * remaining a transparent pass-through in local Node.js unit tests.
+ */
+async function withEdgeCache(request, ctx, ttlSec, producer) {
+  const edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
+  if (!edgeCache) {
+    return await producer();
+  }
+  const cacheKey = new Request(request.url, { method: "GET" });
+  const hit = await edgeCache.match(cacheKey);
+  if (hit) {
+    const h = new Headers(hit.headers);
+    h.set("X-OHFD-Cache", "HIT");
+    return new Response(hit.body, { status: hit.status, statusText: hit.statusText, headers: h });
+  }
+  const resp = await producer();
+  if (resp.status === 200) {
+    const h = new Headers(resp.headers);
+    if (!h.has("Cache-Control")) {
+      h.set("Cache-Control", `public, max-age=${ttlSec}`);
+    }
+    const cacheable = new Response(resp.body, {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers: h,
+    });
+    const putPromise = edgeCache.put(cacheKey, cacheable.clone());
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+    const outH = new Headers(cacheable.headers);
+    outH.set("X-OHFD-Cache", "MISS");
+    return new Response(cacheable.body, {
+      status: cacheable.status,
+      statusText: cacheable.statusText,
+      headers: outH,
+    });
+  }
+  return resp;
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const primaryHost = env.PRIMARY_HOST || "ohfd.org";
 
@@ -997,7 +1062,7 @@ export default {
       }
 
       if (url.pathname === "/api/v1/skimmers" && request.method === "GET") {
-        return await handleGetSkimmers(url, env, nowSec);
+        return await withEdgeCache(request, ctx, 30, () => handleGetSkimmers(url, env, nowSec));
       }
 
       if (url.pathname === "/api/v1/heartbeat" && request.method === "POST") {
@@ -1005,16 +1070,18 @@ export default {
       }
 
       if (url.pathname === "/api/v1/spots" && request.method === "GET") {
-        return await handleGetSpots(url, env, nowSec);
+        return await withEdgeCache(request, ctx, 30, () => handleGetSpots(url, env, nowSec));
       }
 
       if (url.pathname === "/api/v1/spots.csv" && request.method === "GET") {
-        return await handleGetSpotsCsv(url, env, nowSec);
+        return await withEdgeCache(request, ctx, 30, () => handleGetSpotsCsv(url, env, nowSec));
       }
 
       const stationLatestMatch = url.pathname.match(/^\/api\/v1\/station\/([^/]+)\/latest\/?$/);
       if (stationLatestMatch && request.method === "GET") {
-        return await handleGetStationLatest(stationLatestMatch[1], url, env, nowSec);
+        return await withEdgeCache(request, ctx, 30, () =>
+          handleGetStationLatest(stationLatestMatch[1], url, env, nowSec)
+        );
       }
 
       if (url.pathname === "/api/v1/spot" && request.method === "POST") {
@@ -1023,12 +1090,14 @@ export default {
 
       const badgeMatch = url.pathname.match(/^\/(?:api\/v1\/)?badge\/([^/]+)\.svg$/);
       if (badgeMatch && request.method === "GET") {
-        return await handleGetStationBadge(badgeMatch[1], env, nowSec);
+        return await withEdgeCache(request, ctx, 60, () => handleGetStationBadge(badgeMatch[1], env, nowSec));
       }
 
       const feedMatch = url.pathname.match(/^\/(?:api\/v1\/)?feed\/([^/]+)\.xml$/);
       if (feedMatch && request.method === "GET") {
-        return await handleGetStationFeed(feedMatch[1], env, primaryHost, nowSec);
+        return await withEdgeCache(request, ctx, 60, () =>
+          handleGetStationFeed(feedMatch[1], env, primaryHost, nowSec)
+        );
       }
 
       if (url.pathname.startsWith("/api/")) {

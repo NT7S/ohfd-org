@@ -621,4 +621,47 @@ test("API: map_spots keeps older DX paths visible even when newer spots exceed f
   const aa7Link = agg.links.find((l) => l.rx_call === "AA7US");
   assert.equal(aa7Link.count, 6);
   assert.equal(aa7Link.best_snr, -10.0);
+  assert.deepEqual(body.stats_24h, { spots: 7, unique_tx: 1, unique_rx: 2 });
+});
+
+test("Edge cache: withEdgeCache serves repeat GETs from caches.default without hitting D1", async () => {
+  const db = createMockD1();
+  const env = createEnv(db);
+  let dbCalls = 0;
+  const origPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (...args) => {
+    dbCalls++;
+    return origPrepare(...args);
+  };
+
+  const store = new Map();
+  const prevCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const hit = store.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, resp) {
+        store.set(req.url, resp.clone());
+      },
+    },
+  };
+
+  try {
+    const req1 = new Request("https://ohfd.org/api/v1/spots?limit=200&since_sec=86400");
+    const r1 = await worker.fetch(req1, env, { waitUntil: (p) => p });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("X-OHFD-Cache"), "MISS");
+    const callsAfterFirst = dbCalls;
+    assert.equal(callsAfterFirst, 3, "Default unfiltered 24h view should run only 3 D1 queries (no COUNT/stats scans)");
+
+    const req2 = new Request("https://ohfd.org/api/v1/spots?limit=200&since_sec=86400");
+    const r2 = await worker.fetch(req2, env, { waitUntil: (p) => p });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("X-OHFD-Cache"), "HIT");
+    assert.equal(dbCalls, callsAfterFirst, "Cache HIT must execute 0 D1 queries");
+  } finally {
+    globalThis.caches = prevCaches;
+  }
 });
