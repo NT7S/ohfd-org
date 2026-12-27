@@ -413,6 +413,8 @@ test("Telemetry Hub: station latest API, CSV export, SVG badge, Atom feed, SPA r
   assert.equal(latestJson.ok, true);
   assert.equal(latestJson.found, true);
   assert.equal(latestJson.station, "NT7S-2");
+  assert.equal(latestJson.base_call, "NT7S");
+  assert.equal(latestJson.ssid, 2);
   assert.equal(latestJson.latest.temp_c, 15);
   assert.equal(latestJson.latest.temp_f, 59);
   assert.equal(latestJson.latest.pressure_hpa, 1018);
@@ -421,6 +423,13 @@ test("Telemetry Hub: station latest API, CSV export, SVG badge, Atom feed, SPA r
   assert.deepEqual(latestJson.latest.alarms, ["MAINS_OK", "SOLAR_CHG"]);
   assert.equal(latestJson.stats.spots_24h, 1);
   assert.equal(latestJson.stats.skimmers_30d, 1);
+  assert.deepEqual(latestJson.stats.ssids_seen, [0, 2]);
+
+  // Base callsign rollup reports ssid: null and lists all active SSIDs
+  const baseRes = await (await worker.fetch(new Request("https://ohfd.org/api/v1/station/NT7S/latest"), env)).json();
+  assert.equal(baseRes.base_call, "NT7S");
+  assert.equal(baseRes.ssid, null);
+  assert.deepEqual(baseRes.stats.ssids_seen, [0, 2]);
 
   // Unknown station returns 200 { found: false } (Home Assistant friendly)
   const missingRes = await (await worker.fetch(new Request("https://ohfd.org/api/v1/station/W1AW/latest"), env)).json();

@@ -673,6 +673,47 @@ export class StationViewController {
           ? "listed"
           : "stale";
 
+    const baseCall = d.base_call || d.station.replace(/-(?:[0-9]|1[0-5])$/, "");
+    const activeSsid = d.ssid ?? null;
+    const ssidSet = new Set(stats.ssids_seen || []);
+    if (activeSsid !== null) ssidSet.add(activeSsid);
+    const ssidsList = [...ssidSet].sort((a, b) => a - b);
+
+    const ssidPills = [];
+    if (ssidsList.length > 0) {
+      ssidPills.push(
+        el("a", {
+          href: `/s/${encodeURIComponent(baseCall)}`,
+          class: `chip${activeSsid === null ? " active" : ""}`,
+          title: `Show all SSIDs for ${baseCall}`,
+          text: "All SSIDs",
+          style: "text-decoration:none;",
+          onclick: (ev) => {
+            if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+            ev.preventDefault();
+            this.onNavigateStation(baseCall);
+          },
+        })
+      );
+      for (const s of ssidsList) {
+        const target = `${baseCall}-${s}`;
+        ssidPills.push(
+          el("a", {
+            href: `/s/${encodeURIComponent(target)}`,
+            class: `chip${activeSsid === s ? " active" : ""}`,
+            title: `Filter strictly to ${target}`,
+            text: `-${s}`,
+            style: "text-decoration:none;",
+            onclick: (ev) => {
+              if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+              ev.preventDefault();
+              this.onNavigateStation(target);
+            },
+          })
+        );
+      }
+    }
+
     // Header toolbar card
     const headerCard = el("div", { class: "card" }, [
       el("div", { class: "card-header", style: "margin-bottom:0;" }, [
@@ -689,6 +730,9 @@ export class StationViewController {
               text: b,
             })
           ),
+          ...(ssidPills.length > 0
+            ? [el("div", { class: "filter-row", style: "margin-left:0.25rem;" }, ssidPills)]
+            : []),
         ]),
         el("div", { class: "filter-row" }, [
           switchInput,
@@ -1180,6 +1224,7 @@ curl -s "${origin}/api/v1/spots?tx_call=${encCall}&limit=200" | jq .`;
     const tbl = el("table", { class: "compact-table" }, [
       el("thead", {}, el("tr", {}, [
         el("th", { text: "UTC" }),
+        el("th", { text: "SSID" }),
         el("th", { text: "Tier / Band" }),
         el("th", { text: "Power" }),
         el("th", { text: "SNR" }),
@@ -1193,8 +1238,21 @@ curl -s "${origin}/api/v1/spots?tx_call=${encCall}&limit=200" | jq .`;
           class: "legend-swatch",
           style: `background:${bandColor(s.band)};margin-right:0.35rem;vertical-align:middle;`,
         });
+        const ssidTarget = `${s.tx_call}-${s.tx_ssid ?? 0}`;
+        const ssidPill = el("a", {
+          href: `/s/${encodeURIComponent(ssidTarget)}`,
+          class: "band-pill call-link",
+          title: `View ${ssidTarget} only`,
+          text: `-${s.tx_ssid ?? 0}`,
+          onclick: (ev) => {
+            if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+            ev.preventDefault();
+            this.onNavigateStation(ssidTarget);
+          },
+        });
         return el("tr", {}, [
           el("td", { class: "mono small muted", text: formatUtcShort(s.ts) }),
+          el("td", {}, ssidPill),
           el("td", { class: "mono small" }, [bandDot, `${s.tier} · ${s.band}`]),
           el("td", { class: "mono small", text: formatPower(s.tx_pwr_dbm) }),
           el("td", { class: "mono", style: `color:${snrColor(s.snr_db)};font-weight:600;`, text: `${s.snr_db > 0 ? "+" : ""}${s.snr_db} dB` }),

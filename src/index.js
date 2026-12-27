@@ -685,8 +685,15 @@ async function handleGetStationLatest(rawCall, url, env, nowSec) {
     .bind(...baseBinds)
     .all();
 
+  const ssidsRes = await env.DB.prepare(
+    `SELECT DISTINCT tx_ssid FROM spots WHERE tx_call = ? ORDER BY tx_ssid ASC`
+  )
+    .bind(sel.baseCall)
+    .all();
+
   const schemasSeen = [...new Set((distinctRes.results || []).map((r) => Number(r.schema_id)))].sort((a, b) => a - b);
   const bandsSeen = [...new Set((distinctRes.results || []).map((r) => r.band).filter(Boolean))];
+  const ssidsSeen = [...new Set((ssidsRes.results || []).map((r) => Number(r.tx_ssid)))].sort((a, b) => a - b);
 
   const mapped = latestRow ? mapSpotRow(latestRow) : null;
   const flat = mapped ? flattenSpot(mapped) : null;
@@ -696,6 +703,8 @@ async function handleGetStationLatest(rawCall, url, env, nowSec) {
       ok: true,
       found: Boolean(flat),
       station: sel.full,
+      base_call: sel.baseCall,
+      ssid: sel.ssid,
       generated_at_utc: new Date(nowSec * 1000).toISOString(),
       age_sec: mapped ? Math.max(0, nowSec - mapped.ts) : null,
       latest: flat,
@@ -710,6 +719,7 @@ async function handleGetStationLatest(rawCall, url, env, nowSec) {
         best_km_per_mw: statsRow?.best_km_per_mw ?? null,
         schemas_seen: schemasSeen,
         bands_seen: bandsSeen,
+        ssids_seen: ssidsSeen,
       },
     },
     200,
