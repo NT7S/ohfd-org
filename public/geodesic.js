@@ -198,8 +198,10 @@ export function aggregateSpotMapData(spots) {
     if (role === "rx") st.isRx = true;
     if (spot.band) st.bands.add(spot.band);
     if (spot.tier) st.tiers.add(spot.tier);
-    st.spots += 1;
-    if (Number.isFinite(spot.snr_db) && spot.snr_db > st.bestSnr) st.bestSnr = spot.snr_db;
+    const rowCount = Number(spot.path_count) > 0 ? Number(spot.path_count) : 1;
+    const rowBestSnr = Number.isFinite(spot.best_snr_db) ? spot.best_snr_db : spot.snr_db;
+    st.spots += rowCount;
+    if (Number.isFinite(rowBestSnr) && rowBestSnr > st.bestSnr) st.bestSnr = rowBestSnr;
     if (Number.isFinite(spot.distance_km) && spot.distance_km > st.maxDistKm) {
       st.maxDistKm = spot.distance_km;
     }
@@ -221,6 +223,8 @@ export function aggregateSpotMapData(spots) {
 
     if (!hasTx || !hasRx) continue;
 
+    const rowCount = Number(s.path_count) > 0 ? Number(s.path_count) : 1;
+    const rowBestSnr = Number.isFinite(s.best_snr_db) ? s.best_snr_db : s.snr_db;
     const key = `${txFull}|${s.rx_call}|${s.band}`;
     let link = linkMap.get(key);
     if (!link) {
@@ -240,20 +244,20 @@ export function aggregateSpotMapData(spots) {
         tiers: new Set([s.tier]),
         latest_ts: s.ts,
         latest_snr: s.snr_db,
-        best_snr: s.snr_db,
+        best_snr: rowBestSnr,
         tx_pwr_dbm: s.tx_pwr_dbm,
         distance_km: s.distance_km,
         km_per_mw: s.km_per_mw,
         telemetry: s.telemetry,
         spot_ids: [s.id],
-        count: 1,
+        count: rowCount,
       };
       linkMap.set(key, link);
     } else {
-      link.count += 1;
+      link.count += rowCount;
       link.spot_ids.push(s.id);
       link.tiers.add(s.tier);
-      if (Number.isFinite(s.snr_db) && s.snr_db > link.best_snr) link.best_snr = s.snr_db;
+      if (Number.isFinite(rowBestSnr) && rowBestSnr > link.best_snr) link.best_snr = rowBestSnr;
       if (s.ts > link.latest_ts) {
         link.latest_ts = s.ts;
         link.latest_snr = s.snr_db;

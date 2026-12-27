@@ -578,3 +578,47 @@ test("static_skimmers.json: every entry has valid callsign, grid, bands, and opt
     assert.ok(urlCheck.ok, `Invalid web_url for ${call}: ${urlCheck.error}`);
   }
 });
+
+test("API: map_spots keeps older DX paths visible even when newer spots exceed feed limit", async () => {
+  const db = createMockD1();
+  const env = createEnv(db);
+  const now = Math.floor(Date.now() / 1000);
+
+  // 1 older polar DX spot (4 hours ago) + 6 newer local spots
+  db.raw
+    .prepare(
+      "INSERT INTO spots (ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw, dedupe_key) " +
+        "VALUES (?, ?, 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .run(now - 14400, "NT7S", "CN85kb", 40, "OHFD60", "OK1HRA", "JO60", "20m", 14087553, -19.7, 8579, 0.9, "k-ok1hra");
+
+  for (let i = 0; i < 6; i++) {
+    db.raw
+      .prepare(
+        "INSERT INTO spots (ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw, dedupe_key) " +
+          "VALUES (?, ?, 0, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(now - 600 + i * 60, "NT7S", "CN85kb", 37, "OHFD30", "AA7US", "DM41um", "20m", 14087550, -15.0 + i, 1871.6, 0.4, `k-aa7us-${i}`);
+  }
+
+  // Feed limit=3 evicts the older OK1HRA spot from `spots`, but `map_spots` must still include it
+  const res = await worker.fetch(new Request("https://ohfd.org/api/v1/spots?limit=3&since_sec=86400"), env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.spots.length, 3);
+  assert.equal(body.total_matching, 7);
+  assert.equal(body.map_spots.length, 2);
+
+  const ok1 = body.map_spots.find((s) => s.rx_call === "OK1HRA");
+  const aa7 = body.map_spots.find((s) => s.rx_call === "AA7US");
+  assert.ok(ok1, "Older OK1HRA polar path must remain in map_spots");
+  assert.equal(ok1.path_count, 1);
+  assert.equal(aa7.path_count, 6);
+  assert.equal(aa7.best_snr_db, -10.0);
+
+  const agg = aggregateSpotMapData(body.map_spots);
+  assert.equal(agg.links.length, 2);
+  const aa7Link = agg.links.find((l) => l.rx_call === "AA7US");
+  assert.equal(aa7Link.count, 6);
+  assert.equal(aa7Link.best_snr, -10.0);
+});

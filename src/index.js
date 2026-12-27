@@ -553,7 +553,7 @@ async function queryFilteredSpots(url, env, nowSec, maxLimit = 500) {
     .all();
 
   const spots = (spotsRes.results || []).map(mapSpotRow);
-  return { ok: true, spots, txSel, callRaw };
+  return { ok: true, spots, txSel, callRaw, where, binds };
 }
 
 /**
@@ -562,7 +562,30 @@ async function queryFilteredSpots(url, env, nowSec, maxLimit = 500) {
 async function handleGetSpots(url, env, nowSec) {
   const q = await queryFilteredSpots(url, env, nowSec, 500);
   if (!q.ok) return jsonResponse({ ok: false, error: q.error }, q.status);
-  const { spots } = q;
+  const { spots, where, binds } = q;
+
+  // Full-window deduplicated propagation paths (1 row per TX+SSID+RX+band) so busy
+  // stations never evict rarer DX paths (e.g. polar hops) from the map behind LIMIT.
+  const mapStmt = env.DB.prepare(
+    `SELECT id, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw, path_count, best_snr_db ` +
+      `FROM (` +
+      `  SELECT id, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw, ` +
+      `    ROW_NUMBER() OVER (PARTITION BY tx_call, tx_ssid, rx_call, band ORDER BY ts DESC, id DESC) AS rn, ` +
+      `    COUNT(*) OVER (PARTITION BY tx_call, tx_ssid, rx_call, band) AS path_count, ` +
+      `    MAX(snr_db) OVER (PARTITION BY tx_call, tx_ssid, rx_call, band) AS best_snr_db ` +
+      `  FROM spots ${where}` +
+      `) WHERE rn = 1 ORDER BY ts DESC LIMIT 500`
+  );
+  const mapRes = await (binds.length ? mapStmt.bind(...binds) : mapStmt).all();
+  const mapSpots = (mapRes.results || []).map((r) => ({
+    ...mapSpotRow(r),
+    path_count: Number(r.path_count) || 1,
+    best_snr_db: r.best_snr_db !== undefined && r.best_snr_db !== null ? Number(r.best_snr_db) : r.snr_db,
+  }));
+
+  const countStmt = env.DB.prepare(`SELECT COUNT(*) AS total_matching FROM spots ${where}`);
+  const countRow = await (binds.length ? countStmt.bind(...binds) : countStmt).first();
+  const totalMatching = Number(countRow?.total_matching) || spots.length;
 
   // Sub-Milliwatt Club leaderboard (<= 0 dBm, last 30 days, best km/mW per TX+RX+band)
   const lbRes = await env.DB.prepare(
@@ -592,7 +615,9 @@ async function handleGetSpots(url, env, nowSec) {
         unique_tx: Number(statsRow?.tx_24h) || 0,
         unique_rx: Number(statsRow?.rx_24h) || 0,
       },
+      total_matching: totalMatching,
       spots,
+      map_spots: mapSpots,
       submw_leaderboard: leaderboard,
     },
     200,

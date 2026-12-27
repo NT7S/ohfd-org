@@ -444,7 +444,7 @@ function updateFitButton(isFitted) {
   if (worldBtn) worldBtn.classList.toggle("active", !isFitted);
 }
 
-function renderSpotsMap(spots, refit = false) {
+function renderSpotsMap(spots, refit = false, totalSpotCount = null) {
   const legendEl = document.getElementById("spots-map-legend");
   const capEl = document.getElementById("spots-map-caption");
   if (!spotsMap) return;
@@ -462,7 +462,8 @@ function renderSpotsMap(spots, refit = false) {
   const utcNow = new Date().toISOString().slice(11, 16) + " UTC";
   const winSel = document.getElementById("spot-window-filter");
   const winLbl = winSel ? winSel.options[winSel.selectedIndex]?.textContent || "" : "";
-  capEl.textContent = `${links.length} path${links.length === 1 ? "" : "s"} · ${spots.length} spot${spots.length === 1 ? "" : "s"} · ${winLbl} · ${utcNow}`;
+  const shownSpots = totalSpotCount !== null ? totalSpotCount : spots.length;
+  capEl.textContent = `${links.length} path${links.length === 1 ? "" : "s"} · ${shownSpots} spot${shownSpots === 1 ? "" : "s"} · ${winLbl} · ${utcNow}`;
 
   // Legend strip
   legendEl.replaceChildren(
@@ -518,7 +519,9 @@ function renderSpots(refit = false) {
   document.getElementById("stat-tx-24h").textContent = String(data.stats_24h.unique_tx);
   document.getElementById("stat-rx-24h").textContent = String(data.stats_24h.unique_rx);
 
-  renderSpotsMap(data.spots || [], refit);
+  const mapInput = Array.isArray(data.map_spots) ? data.map_spots : (data.spots || []);
+  const totalCount = Number.isFinite(data.total_matching) ? data.total_matching : (data.spots || []).length;
+  renderSpotsMap(mapInput, refit, totalCount);
 
   // Selection banner in spots feed header
   const selBar = document.getElementById("spots-selection-bar");
