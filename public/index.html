@@ -320,19 +320,23 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
   --log-dir /var/lib/ohfd/logs</pre>
           </div>
           <div>
-            <h3>RTL-SDR v4 (<code>rtl_fm</code>) / SDRplay (<code>rx_fm</code> via SoapySDR)</h3>
-            <pre class="code-block"># RTL-SDR v4:
-rtl_fm -M usb -f 14085000 -s 12000 -p 0 - | \
+            <h3>SDRplay / SoapySDR (<code>soapy_ohfd.py</code>) &amp; RTL-SDR v4 (<code>rtl_fm</code>)</h3>
+            <p class="small muted">SDRplay RSP1A/RSP1B/RSPdx/RSPduo on Raspberry Pi / Linux (Bookworm &amp; Trixie &mdash; needs <code>python3-soapysdr python3-numpy</code> + SoapySDRPlay3; auto-selects <code>mode=ST</code> on RSPduo):</p>
+            <pre class="code-block"># Download the pure-NumPy 800 Hz cf32 IQ bridge once:
+curl -LO https://raw.githubusercontent.com/NT7S/open-hf-2800/main/tools/soapy_ohfd.py
+chmod +x soapy_ohfd.py
+
+# Stream 20m (14.085M) or 30m (10.145M) into ohfd-decode:
+./soapy_ohfd.py 14.085M | \
+ohfd-decode --rate 800 --format cf32 --dial 14.085M \
+  --rx-call YOURCALL --rx-grid CN85kc \
+  --rig "SDRplay" --antenna "Dipole" \
+  --pskreporter --directory-url https://ohfd.org --pretty</pre>
+            <p class="small muted" style="margin-top:0.5rem;"><strong>RTL-SDR v4 (<code>rtl_fm</code>):</strong></p>
+            <pre class="code-block">rtl_fm -M usb -f 14085000 -s 12000 -p 0 - | \
 ohfd-decode --rate 12000 --format s16le --dial 14.085M \
   --rx-call YOURCALL --rx-grid CN85kc \
   --rig "RTL-SDR v4" --antenna "Dipole" \
-  --pskreporter --directory-url https://ohfd.org --pretty
-
-# SDRplay (with SoapySDR + rx_tools):
-rx_fm -d driver=sdrplay -M usb -f 14085000 -s 12000 - | \
-ohfd-decode --rate 12000 --format s16le --dial 14.085M \
-  --rx-call YOURCALL --rx-grid CN85kc \
-  --rig "SDRplay" --antenna "Dipole" \
   --pskreporter --directory-url https://ohfd.org --pretty</pre>
 
             <h3 style="margin-top:0.95rem;">GQRX / SDR++ / SDRconnect UDP Audio (48 kHz <code>s16le</code>)</h3>
