@@ -1,0 +1,33 @@
+{
+  "id": "/tx/",
+  "name": "OHFD TX — Offline Audio Generator",
+  "short_name": "OHFD TX",
+  "description": "Zero-clock, 100% offline OHFD30 / OHFD60 / OHFD120 weak-signal HF audio beacon & telemetry generator (WASM).",
+  "start_url": "/tx/",
+  "scope": "/tx/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1017",
+  "theme_color": "#0b1017",
+  "categories": ["utilities", "communication"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -841,8 +841,45 @@ test("Worker: /dl/ latest tarball redirects & CSP allows ohf2800.org release hyd
   };
   const fbRes = await worker.fetch(new Request("https://ohfd.org/dl/ohfd-decode-linux-x86_64.tar.gz"), envDown);
   assert.equal(fbRes.status, 302);
-  assert.match(fbRes.headers.get("Location"), /open-hf-2800-0\.7\.0-beta\.2-linux-x86_64\.tar\.gz$/);
+  assert.match(fbRes.headers.get("Location"), /open-hf-2800-0\.7\.0-beta\.4-linux-x86_64\.tar\.gz$/);
 
   const badDl = await worker.fetch(new Request("https://ohfd.org/dl/unknown.tar.gz"), envDown);
   assert.equal(badDl.status, 404);
+});
+
+test("/tx PWA manifest, service worker headers, and CSP directives", async () => {
+  const db = createMockD1();
+  const mockAssets = {
+    async fetch(req) {
+      const p = new URL(req.url).pathname;
+      if (p === "/tx/manifest.webmanifest") {
+        return new Response('{"name":"OHFD TX"}', { status: 200 });
+      }
+      if (p === "/tx/sw.js") {
+        return new Response("self.addEventListener('install', () => {});", { status: 200 });
+      }
+      return new Response("<!doctype html><html><body>TX</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    },
+  };
+  const env = { DB: db, PRIMARY_HOST: "ohfd.org", ASSETS: mockAssets };
+
+  const manifestRes = await worker.fetch(new Request("https://ohfd.org/tx/manifest.webmanifest"), env);
+  assert.equal(manifestRes.status, 200);
+  assert.equal(manifestRes.headers.get("Content-Type"), "application/manifest+json; charset=utf-8");
+
+  const swRes = await worker.fetch(new Request("https://ohfd.org/tx/sw.js"), env);
+  assert.equal(swRes.status, 200);
+  assert.equal(swRes.headers.get("Content-Type"), "application/javascript; charset=utf-8");
+  assert.equal(swRes.headers.get("Cache-Control"), "no-cache");
+  assert.equal(swRes.headers.get("Service-Worker-Allowed"), "/tx/");
+
+  const txHtml = await worker.fetch(new Request("https://ohfd.org/tx/"), env);
+  assert.equal(txHtml.status, 200);
+  const csp = txHtml.headers.get("Content-Security-Policy") || "";
+  assert.match(csp, /worker-src 'self'/);
+  assert.match(csp, /manifest-src 'self'/);
+  assert.match(csp, /'wasm-unsafe-eval'/);
 });

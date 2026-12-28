@@ -1046,6 +1046,7 @@ function inferContentType(pathname) {
   if (lower.endsWith(".css")) return "text/css; charset=utf-8";
   if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript; charset=utf-8";
   if (lower.endsWith(".wasm")) return "application/wasm";
+  if (lower.endsWith(".webmanifest")) return "application/manifest+json; charset=utf-8";
   if (lower.endsWith(".json")) return "application/json; charset=utf-8";
   if (lower.endsWith(".svg")) return "image/svg+xml";
   if (lower.endsWith(".webp")) return "image/webp";
@@ -1067,7 +1068,10 @@ function withSecurityHeaders(response, pathname) {
   if (
     response.status >= 200 &&
     response.status < 300 &&
-    (!existingCt || existingCt === "application/octet-stream")
+    (!existingCt ||
+      existingCt === "application/octet-stream" ||
+      (existingCt === "text/plain" &&
+        (pathname.toLowerCase().endsWith(".webmanifest") || pathname === "/tx/sw.js")))
   ) {
     const inferred = inferContentType(pathname);
     if (inferred) {
@@ -1077,6 +1081,10 @@ function withSecurityHeaders(response, pathname) {
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   headers.set("X-Frame-Options", "SAMEORIGIN");
+  if (pathname === "/tx/sw.js") {
+    headers.set("Cache-Control", "no-cache");
+    headers.set("Service-Worker-Allowed", "/tx/");
+  }
   if ((headers.get("Content-Type") || "").toLowerCase().includes("text/html")) {
     const scriptSrc = pathname.startsWith("/tx")
       ? "'self' 'unsafe-inline' 'wasm-unsafe-eval'"
@@ -1086,7 +1094,7 @@ function withSecurityHeaders(response, pathname) {
       : "'self' 'unsafe-inline' https://cdn.jsdelivr.net";
     headers.set(
       "Content-Security-Policy",
-      `default-src 'self'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src 'self' data: https://server.arcgisonline.com; connect-src 'self' https://ohf2800.org; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
+      `default-src 'self'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src 'self' data: https://server.arcgisonline.com; connect-src 'self' https://ohf2800.org; media-src 'self' blob:; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self'`
     );
   }
   return new Response(response.body, {
@@ -1141,7 +1149,7 @@ async function withEdgeCache(request, ctx, ttlSec, producer) {
   return resp;
 }
 
-const DL_FALLBACK_TAG = "v0.7.0-beta.2";
+const DL_FALLBACK_TAG = "v0.7.0-beta.4";
 const DL_FALLBACK_VER = DL_FALLBACK_TAG.replace(/^v/, "");
 const DL_ARCH_MAP = {
   "/dl/ohfd-decode-linux-arm64.tar.gz": {

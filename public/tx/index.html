@@ -3,8 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0b1017" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="OHFD TX" />
   <title>OHFD30 / OHFD60 / OHFD120 — Browser Audio Generator (WASM)</title>
   <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
   <style>
     :root {
       --bg: #0b1017;
@@ -53,6 +59,28 @@
       color: var(--accent);
       vertical-align: middle;
       margin-left: 0.4rem;
+    }
+    .badge.ok {
+      border-color: #1e5642;
+      background: #0d2b22;
+      color: var(--ok);
+    }
+    .badge.warn {
+      border-color: #6b4e18;
+      background: #2b200b;
+      color: var(--accent-2);
+    }
+    .header-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+    }
+    .pwa-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
     }
     main {
       max-width: 1120px;
@@ -329,8 +357,17 @@
     </div>
   </nav>
   <header>
-    <h1>OHFD30 / OHFD60 / OHFD120 Audio Generator <span class="badge">WASM &bull; 100% Client-Side</span></h1>
-    <p>Encode open-hf-2800 asynchronous deep-SNR 8-FSK beacons &amp; telemetry in your browser &mdash; play live USB audio, export a <code>.wav</code> for <code>ohfd-decode</code>, or copy ready-to-upload <code>Etherkit JTEncode v1.6.0</code> Arduino code.</p>
+    <div class="header-row">
+      <h1>
+        OHFD30 / OHFD60 / OHFD120 Audio Generator
+        <span class="badge">WASM &bull; 100% Client-Side</span>
+        <span class="badge hidden" id="pwaBadge">Offline Ready</span>
+      </h1>
+      <div class="pwa-actions">
+        <button class="btn small primary hidden" id="btnInstallPwa" type="button">Install Offline App</button>
+      </div>
+    </div>
+    <p>Encode open-hf-2800 asynchronous deep-SNR 8-FSK beacons &amp; telemetry in your browser &mdash; works offline in Airplane Mode once cached, plays live USB audio, exports <code>.wav</code> for <code>ohfd-decode</code>, or copies <code>Etherkit JTEncode v1.6.0</code> Arduino code.</p>
   </header>
 
   <main>
@@ -845,13 +882,43 @@
       });
     });
 
+    // Remember basic station identity locally so opening the offline PWA in the field
+    // already has your callsign, grid, power, and tier ready to transmit.
+    const PREFS_KEY = "ohfd_tx_prefs_v1";
+    const PREF_IDS = ["tier", "callsign", "ssid", "grid", "powerDbm", "tone0Hz"];
+    function loadStationPrefs() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "null");
+        if (!saved || typeof saved !== "object") return;
+        for (const id of PREF_IDS) {
+          if (typeof saved[id] === "string" && $(id)) {
+            $(id).value = saved[id];
+          }
+        }
+      } catch {}
+    }
+    function saveStationPrefs() {
+      try {
+        const out = {};
+        for (const id of PREF_IDS) {
+          if ($(id)) out[id] = $(id).value;
+        }
+        localStorage.setItem(PREFS_KEY, JSON.stringify(out));
+      } catch {}
+    }
+    loadStationPrefs();
+
     $("schema").addEventListener("change", () => {
       showSchemaPane(Number($("schema").value));
       refreshEncode();
     });
     document.querySelectorAll("input, select").forEach((el) => {
-      el.addEventListener("input", refreshEncode);
-      el.addEventListener("change", refreshEncode);
+      const onEdit = () => {
+        if (PREF_IDS.includes(el.id)) saveStationPrefs();
+        refreshEncode();
+      };
+      el.addEventListener("input", onEdit);
+      el.addEventListener("change", onEdit);
     });
 
     loadOhfdWasm("./ohfd_encode.wasm")
@@ -863,20 +930,97 @@
         setStatus(`Failed to load ohfd_encode.wasm: ${err.message} (serve over HTTP, not file://)`, "err");
       });
 
-    // Keep the top-right live skimmer summary in sync with the main site
-    fetch("/api/v1/skimmers")
-      .then((r) => r.json())
-      .then((data) => {
-        const navSum = document.getElementById("nav-summary");
-        if (!navSum || !data?.summary) return;
-        const { online, stale, listed } = data.summary;
+    // Offline PWA registration, install prompt & online/offline status pill
+    let swCached = false;
+    function updateOfflineIndicators() {
+      const badge = $("pwaBadge");
+      const navSum = document.getElementById("nav-summary");
+      const online = navigator.onLine !== false;
+      if (badge) {
+        if (!online) {
+          badge.textContent = "Offline Mode · Ready to TX";
+          badge.className = "badge warn";
+        } else if (swCached) {
+          badge.textContent = "Offline Ready";
+          badge.className = "badge ok";
+        }
+      }
+      if (!online && navSum) {
         const dot = document.createElement("span");
-        dot.className = `dot ${online > 0 ? "online" : "listed"}`;
+        dot.className = "dot online";
         const txt = document.createElement("span");
-        txt.textContent = `${online} online · ${listed} listed${stale ? ` · ${stale} stale` : ""}`;
+        txt.textContent = "Offline · Ready to TX";
         navSum.replaceChildren(dot, txt);
-      })
-      .catch(() => {});
+      }
+    }
+
+    let deferredInstallPrompt = null;
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      const btn = $("btnInstallPwa");
+      if (btn) btn.classList.remove("hidden");
+    });
+    window.addEventListener("appinstalled", () => {
+      deferredInstallPrompt = null;
+      const btn = $("btnInstallPwa");
+      if (btn) btn.classList.add("hidden");
+      setStatus("OHFD TX installed for offline use.", "ok");
+    });
+    $("btnInstallPwa")?.addEventListener("click", async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice.catch(() => {});
+      deferredInstallPrompt = null;
+      $("btnInstallPwa")?.classList.add("hidden");
+    });
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker
+        .register("./sw.js", { scope: "./" })
+        .then(() => navigator.serviceWorker.ready)
+        .then(() => {
+          swCached = true;
+          updateOfflineIndicators();
+        })
+        .catch(() => {});
+    }
+
+    function refreshNavSkimmerSummary() {
+      if (navigator.onLine === false) {
+        updateOfflineIndicators();
+        return;
+      }
+      fetch("/api/v1/skimmers")
+        .then((r) => r.json())
+        .then((data) => {
+          const navSum = document.getElementById("nav-summary");
+          if (!navSum || !data?.summary) return;
+          const { online, stale, listed } = data.summary;
+          const dot = document.createElement("span");
+          dot.className = `dot ${online > 0 ? "online" : "listed"}`;
+          const txt = document.createElement("span");
+          txt.textContent = `${online} online · ${listed} listed${stale ? ` · ${stale} stale` : ""}`;
+          navSum.replaceChildren(dot, txt);
+        })
+        .catch(() => {
+          const navSum = document.getElementById("nav-summary");
+          if (!navSum) return;
+          const dot = document.createElement("span");
+          dot.className = "dot online";
+          const txt = document.createElement("span");
+          txt.textContent = "Offline · Ready to TX";
+          navSum.replaceChildren(dot, txt);
+        });
+    }
+
+    window.addEventListener("online", () => {
+      updateOfflineIndicators();
+      refreshNavSkimmerSummary();
+    });
+    window.addEventListener("offline", updateOfflineIndicators);
+    updateOfflineIndicators();
+    refreshNavSkimmerSummary();
   </script>
 </body>
 </html>
