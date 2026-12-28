@@ -118,7 +118,7 @@
             <h3>Option A &mdash; Automatic Live Heartbeat (<code>ohfd-decode</code> / <code>open-hf-2800</code>)</h3>
             <p class="small muted">Run the standalone <code>ohfd-decode</code> binary (included in <a href="https://ohf2800.org/download" target="_blank" rel="noopener">open-hf-2800 native downloads</a>) on your Raspberry Pi, Linux box, or SDR host and pipe mono USB audio into it from <code>kiwirecorder.py</code>, <code>rtl_fm</code>, or KA9Q-radio (<code>--udp ... --rtp</code>). Set <code>--dial</code> to the band&rsquo;s <strong>USB dial frequency</strong> (e.g. <code>14.085M</code> &mdash; OHFD sits at +2.6 kHz), <code>--rate</code> to match your audio stream (default <code>12000</code>), and <code>--rx-call</code> / <code>--rx-grid</code> to your real callsign and 4- or 6-char Maidenhead grid (no account or API key needed):</p>
             <pre class="code-block">kiwirecorder.py -s localhost -p 8073 \
-  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
+  -f 14085.0 -m usb -L 2300 -H 2900 --ncomp --nc | \
 ohfd-decode --rate 12000 --format s16le --dial 14.085M \
   --rx-call YOURCALL --rx-grid CN85kc \
   --rig "KiwiSDR" --antenna "EFHW" \
@@ -303,9 +303,9 @@ cd open-hf-2800/native &amp;&amp; cargo build --release --locked -p ohf-decode</
         <div class="grid-2">
           <div>
             <h3>KiwiSDR Local Pipe (<code>kiwirecorder.py</code>)</h3>
-            <p class="small muted">Streams a 2300&ndash;2900 Hz USB slice at 12 kHz (<code>--raw</code> skips the 44-byte WAV header) into <code>ohfd-decode</code>:</p>
+            <p class="small muted">Streams an uncompressed (<code>--ncomp</code>) 2300&ndash;2900 Hz USB slice at 12 kHz directly to stdout (<code>--nc</code>) into <code>ohfd-decode</code>. Run one pipeline per band with the same <code>--rx-call</code> and ohfd.org merges all active bands automatically:</p>
             <pre class="code-block">kiwirecorder.py -s localhost -p 8073 \
-  -f 14085.0 -m usb -L 2300 -H 2900 --no_api --nc --raw --stdout | \
+  -f 14085.0 -m usb -L 2300 -H 2900 --ncomp --nc | \
 ohfd-decode --rate 12000 --format s16le --dial 14.085M \
   --rx-call YOURCALL --rx-grid CN85kc \
   --rig "KiwiSDR" --antenna "EFHW" \

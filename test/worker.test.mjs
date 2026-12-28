@@ -28,6 +28,8 @@ function createMockD1() {
   const db = new DatabaseSync(":memory:");
   const migrationSql = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
   db.exec(migrationSql);
+  const migration2Sql = readFileSync(new URL("../migrations/0002_skimmer_band_ts.sql", import.meta.url), "utf8");
+  db.exec(migration2Sql);
 
   function wrapStmt(sql, params = []) {
     return {
@@ -218,7 +220,7 @@ test("API: skimmers directory static seeding, heartbeat upsert, token auth & val
   const hbJson = await goodHb.json();
   assert.equal(hbJson.ok, true);
   assert.equal(hbJson.claimed, true);
-  assert.deepEqual(hbJson.bands, ["20m", "30m"]);
+  assert.deepEqual(hbJson.bands, ["30m", "20m"]);
 
   // Updating claimed station without token or with wrong token returns 403
   const noTok = await worker.fetch(
@@ -671,4 +673,64 @@ test("Edge cache: withEdgeCache serves repeat GETs from caches.default without h
   } finally {
     globalThis.caches = prevCaches;
   }
+});
+
+test("Multi-process skimmer heartbeats merge active bands without throttling each other", async () => {
+  const db = createMockD1();
+  const env = createEnv(db);
+
+  const postHb = async (payload) => {
+    const resp = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+    return { status: resp.status, body: await resp.json() };
+  };
+
+  // Three separate ohfd-decode processes for K5KHK starting within the same second (40m, 30m, 20m)
+  const r40 = await postHb({ callsign: "K5KHK", grid: "FN13dc", bands: ["40m"], dials_hz: [7044000], software: "ohfd-decode 0.6.2-beta.2", rig: "KiwiSDR" });
+  assert.equal(r40.status, 200);
+  assert.deepEqual(r40.body.bands, ["40m"]);
+
+  const r30 = await postHb({ callsign: "K5KHK", grid: "FN13dc", bands: ["30m"], dials_hz: [10134000], software: "ohfd-decode 0.6.2-beta.2", rig: "KiwiSDR" });
+  assert.equal(r30.status, 200);
+  assert.equal(r30.body.throttled, undefined);
+  assert.deepEqual(r30.body.bands, ["40m", "30m"]);
+
+  const r20 = await postHb({ callsign: "K5KHK", grid: "FN13dc", bands: ["20m"], dials_hz: [14085000], software: "ohfd-decode 0.6.2-beta.2", rig: "KiwiSDR" });
+  assert.equal(r20.status, 200);
+  assert.equal(r20.body.throttled, undefined);
+  assert.deepEqual(r20.body.bands, ["40m", "30m", "20m"]);
+
+  // Immediate duplicate heartbeat on an already-fresh band (20m) IS still throttled
+  const r20Dup = await postHb({ callsign: "K5KHK", grid: "FN13dc", bands: ["20m"], dials_hz: [14085000], software: "ohfd-decode 0.6.2-beta.2", rig: "KiwiSDR" });
+  assert.equal(r20Dup.body.throttled, true);
+
+  // GET /api/v1/skimmers lists all 3 active bands together
+  const dir = await (await worker.fetch(new Request("https://ohfd.org/api/v1/skimmers"), env)).json();
+  const khk = dir.skimmers.find((s) => s.callsign === "K5KHK");
+  assert.deepEqual(khk.bands, ["40m", "30m", "20m"]);
+  assert.deepEqual(khk.dials_hz, [7044000, 10134000, 14085000]);
+
+  // Aging out 40m past ONLINE_WINDOW_SEC removes only 40m while keeping 30m and 20m online
+  const nowSec = Math.floor(Date.now() / 1000);
+  const agedMap = JSON.stringify({
+    "40m": { ts: nowSec - 1800, dial_hz: 7044000 },
+    "30m": { ts: nowSec - 60, dial_hz: 10134000 },
+    "20m": { ts: nowSec - 30, dial_hz: 14085000 },
+  });
+  db.raw.prepare("UPDATE skimmers SET band_ts_json = ? WHERE callsign = 'K5KHK'").run(agedMap);
+  const dirAfterAge = await (await worker.fetch(new Request("https://ohfd.org/api/v1/skimmers"), env)).json();
+  const khkAged = dirAfterAge.skimmers.find((s) => s.callsign === "K5KHK");
+  assert.deepEqual(khkAged.bands, ["30m", "20m"]);
+
+  // Single-VFO transceiver (ohf-modemd) QSY replaces its previous band immediately
+  const m20 = await postHb({ callsign: "NT7S", grid: "CN85kb", bands: ["20m"], dials_hz: [14085000], software: "ohf-modemd 0.6.2-beta.2", rig: "IC-705" });
+  assert.deepEqual(m20.body.bands, ["20m"]);
+  const m30 = await postHb({ callsign: "NT7S", grid: "CN85kb", bands: ["30m"], dials_hz: [10134000], software: "ohf-modemd 0.6.2-beta.2", rig: "IC-705" });
+  assert.deepEqual(m30.body.bands, ["30m"]);
 });

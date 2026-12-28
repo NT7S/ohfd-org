@@ -142,6 +142,43 @@ function safeJsonObject(str) {
   }
 }
 
+const BAND_ORDER = OHFD_BANDS.map((b) => b.band);
+
+function sortBandsCanonical(bands) {
+  const uniq = new Set((bands || []).filter((b) => VALID_BAND_SET.has(b)));
+  return BAND_ORDER.filter((b) => uniq.has(b));
+}
+
+function parseBandTsMap(bandTsJson, fallbackBandsJson, fallbackLastSeenTs) {
+  const raw = safeJsonObject(bandTsJson);
+  const out = {};
+  if (raw) {
+    for (const [band, val] of Object.entries(raw)) {
+      if (!VALID_BAND_SET.has(band)) continue;
+      if (typeof val === "number" && Number.isFinite(val)) {
+        out[band] = { ts: Math.floor(val), dial_hz: null };
+      } else if (val && typeof val === "object" && Number.isFinite(Number(val.ts))) {
+        const dial = Number(val.dial_hz);
+        out[band] = {
+          ts: Math.floor(Number(val.ts)),
+          dial_hz: Number.isFinite(dial) && dial > 0 ? Math.round(dial) : null,
+        };
+      }
+    }
+  }
+  if (Object.keys(out).length === 0 && fallbackBandsJson && Number.isFinite(Number(fallbackLastSeenTs))) {
+    const fbTs = Math.floor(Number(fallbackLastSeenTs));
+    for (const b of safeJsonArray(fallbackBandsJson)) {
+      if (VALID_BAND_SET.has(b)) out[b] = { ts: fbTs, dial_hz: null };
+    }
+  }
+  return out;
+}
+
+function isSingleVfoTransceiver(software) {
+  return /^(ohf-modemd|ohf-gui|ohf-tui|open-hf-2800)/i.test(String(software || "").trim());
+}
+
 /**
  * GET /api/v1/skimmers
  */
@@ -153,7 +190,7 @@ async function handleGetSkimmers(url, env, nowSec) {
 
   const cutoff = nowSec - DIRECTORY_MAX_AGE_SEC;
   const rows = await env.DB.prepare(
-    "SELECT callsign, grid, lat, lon, region, bands_json, dials_json, software, rig, antenna, web_url, spots_24h, first_seen_ts, last_seen_ts " +
+    "SELECT callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, first_seen_ts, last_seen_ts " +
       "FROM skimmers WHERE last_seen_ts >= ? ORDER BY last_seen_ts DESC LIMIT 500"
   )
     .bind(cutoff)
@@ -174,9 +211,28 @@ async function handleGetSkimmers(url, env, nowSec) {
 
   // 1. Live D1 heartbeats first (take precedence over static listings)
   for (const r of rows.results || []) {
-    const bands = safeJsonArray(r.bands_json);
-    const dials = safeJsonArray(r.dials_json);
     const status = computeSkimmerStatus(r.last_seen_ts, nowSec);
+    const bandTsMap = parseBandTsMap(r.band_ts_json, r.bands_json, r.last_seen_ts);
+    let bands;
+    let dials;
+    if (status === "online" && Object.keys(bandTsMap).length > 0) {
+      const activeEntries = Object.entries(bandTsMap).filter(
+        ([, info]) => nowSec - info.ts <= ONLINE_WINDOW_SEC
+      );
+      if (activeEntries.length > 0) {
+        bands = sortBandsCanonical(activeEntries.map(([b]) => b));
+        const activeDials = activeEntries
+          .map(([, info]) => info.dial_hz)
+          .filter((d) => Number.isFinite(d) && d > 0);
+        dials = activeDials.length > 0 ? [...new Set(activeDials)].sort((a, b) => a - b) : safeJsonArray(r.dials_json);
+      } else {
+        bands = sortBandsCanonical(safeJsonArray(r.bands_json));
+        dials = safeJsonArray(r.dials_json);
+      }
+    } else {
+      bands = sortBandsCanonical(safeJsonArray(r.bands_json));
+      dials = safeJsonArray(r.dials_json);
+    }
     const spots24h = Math.max(Number(r.spots_24h) || 0, dbSpotCountMap.get(r.callsign) || 0);
     mergedMap.set(r.callsign, {
       callsign: r.callsign,
@@ -314,7 +370,7 @@ async function handlePostHeartbeat(request, env, nowSec) {
   }
 
   const existing = await env.DB.prepare(
-    "SELECT token_hash, last_seen_ts FROM skimmers WHERE callsign = ?"
+    "SELECT token_hash, last_seen_ts, bands_json, dials_json, band_ts_json FROM skimmers WHERE callsign = ?"
   )
     .bind(hb.callsign)
     .first();
@@ -336,29 +392,79 @@ async function handlePostHeartbeat(request, env, nowSec) {
     tokenHashToStore = await sha256Hex(hb.token);
   }
 
-  // Per-callsign write cooldown (protects D1 write quota against tight loops)
-  if (existing && nowSec - existing.last_seen_ts < HEARTBEAT_COOLDOWN_SEC) {
-    return jsonResponse(
-      {
-        ok: true,
-        callsign: hb.callsign,
-        status: "online",
-        throttled: true,
-        next_allowed_sec: HEARTBEAT_COOLDOWN_SEC - (nowSec - existing.last_seen_ts),
-      },
-      200
-    );
+  // Merge active per-band heartbeats so multi-process skimmers (e.g. separate ohfd-decode
+  // instances for 40m, 30m, and 20m under one callsign) accumulate all active bands instead
+  // of overwriting each other or triggering each other's write cooldown.
+  const prevBandMap = existing
+    ? parseBandTsMap(existing.band_ts_json, existing.bands_json, existing.last_seen_ts)
+    : {};
+
+  // Per-band write cooldown: only throttle when EVERY reported band was already written recently.
+  if (existing && hb.bands.length > 0) {
+    let minAge = Infinity;
+    let allRecent = true;
+    for (const b of hb.bands) {
+      const entry = prevBandMap[b];
+      if (!entry || nowSec - entry.ts >= HEARTBEAT_COOLDOWN_SEC) {
+        allRecent = false;
+        break;
+      }
+      const age = Math.max(0, nowSec - entry.ts);
+      if (age < minAge) minAge = age;
+    }
+    if (allRecent) {
+      return jsonResponse(
+        {
+          ok: true,
+          callsign: hb.callsign,
+          status: "online",
+          throttled: true,
+          next_allowed_sec: Math.max(1, HEARTBEAT_COOLDOWN_SEC - minAge),
+        },
+        200
+      );
+    }
   }
+
+  const nextBandMap = {};
+  const singleRigQsy = isSingleVfoTransceiver(hb.software) && hb.bands.length === 1;
+  if (!singleRigQsy) {
+    for (const [b, info] of Object.entries(prevBandMap)) {
+      if (nowSec - info.ts <= ONLINE_WINDOW_SEC) {
+        nextBandMap[b] = info;
+      }
+    }
+  }
+  for (let i = 0; i < hb.bands.length; i++) {
+    const b = hb.bands[i];
+    const dialHz =
+      hb.dials_hz.length === hb.bands.length
+        ? hb.dials_hz[i]
+        : hb.bands.length === 1 && hb.dials_hz.length > 0
+          ? hb.dials_hz[0]
+          : null;
+    nextBandMap[b] = { ts: nowSec, dial_hz: dialHz };
+  }
+
+  const mergedBands = sortBandsCanonical(Object.keys(nextBandMap));
+  const mergedDials = [
+    ...new Set(
+      mergedBands
+        .map((b) => nextBandMap[b]?.dial_hz)
+        .filter((d) => Number.isFinite(d) && d > 0)
+    ),
+  ].sort((a, b) => a - b);
+  const finalDials = mergedDials.length > 0 ? mergedDials : hb.dials_hz;
 
   const region = classifyRegion(hb.lat, hb.lon);
   await env.DB.prepare(
-    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, software, rig, antenna, web_url, spots_24h, token_hash, first_seen_ts, last_seen_ts) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, token_hash, first_seen_ts, last_seen_ts) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
       "ON CONFLICT(callsign) DO UPDATE SET " +
       "grid = excluded.grid, lat = excluded.lat, lon = excluded.lon, region = excluded.region, " +
-      "bands_json = excluded.bands_json, dials_json = excluded.dials_json, software = excluded.software, " +
-      "rig = excluded.rig, antenna = excluded.antenna, web_url = excluded.web_url, " +
-      "spots_24h = excluded.spots_24h, token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
+      "bands_json = excluded.bands_json, dials_json = excluded.dials_json, band_ts_json = excluded.band_ts_json, " +
+      "software = excluded.software, rig = excluded.rig, antenna = excluded.antenna, web_url = excluded.web_url, " +
+      "spots_24h = MAX(skimmers.spots_24h, excluded.spots_24h), token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
       "last_seen_ts = excluded.last_seen_ts"
   )
     .bind(
@@ -367,8 +473,9 @@ async function handlePostHeartbeat(request, env, nowSec) {
       hb.lat,
       hb.lon,
       region,
-      JSON.stringify(hb.bands),
-      JSON.stringify(hb.dials_hz),
+      JSON.stringify(mergedBands),
+      JSON.stringify(finalDials),
+      JSON.stringify(nextBandMap),
       hb.software,
       hb.rig,
       hb.antenna,
@@ -383,7 +490,7 @@ async function handlePostHeartbeat(request, env, nowSec) {
   logEvent("info", "skimmer_heartbeat", {
     callsign: hb.callsign,
     grid: hb.grid,
-    bands: hb.bands,
+    bands: mergedBands,
     software: hb.software,
   });
 
@@ -392,7 +499,7 @@ async function handlePostHeartbeat(request, env, nowSec) {
     callsign: hb.callsign,
     grid: hb.grid,
     region,
-    bands: hb.bands,
+    bands: mergedBands,
     status: "online",
     claimed: Boolean(tokenHashToStore),
   });
