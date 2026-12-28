@@ -273,13 +273,13 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
             <h3>Headless SDR Host (Prebuilt &mdash; Zero Compile!)</h3>
             <p class="small muted"><code>ohfd-decode</code> is a standalone static Rust binary (~1% CPU, zero GUI/ALSA/soundcard deps, glibc 2.35+). Grab the prebuilt binary for your platform (also bundled in <code>.deb</code>, Arch <code>.pkg.tar.zst</code>, macOS, and Windows releases at <a href="https://ohf2800.org/download" target="_blank" rel="noopener">ohf2800.org/download</a>):</p>
             <p class="small muted" style="margin-top:0.45rem;"><strong>Raspberry Pi 4/5 (Linux ARM64 &mdash; Bookworm / Trixie):</strong></p>
-            <pre class="code-block">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.6.2-beta.2/open-hf-2800-0.6.2-beta.2-linux-arm64.tar.gz
-tar xzf open-hf-2800-0.6.2-beta.2-linux-arm64.tar.gz
-sudo install -m 755 open-hf-2800-0.6.2-beta.2-linux-arm64/ohfd-decode /usr/local/bin/ohfd-decode</pre>
+            <pre class="code-block">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.7.0-beta.2/open-hf-2800-0.7.0-beta.2-linux-arm64.tar.gz
+tar xzf open-hf-2800-0.7.0-beta.2-linux-arm64.tar.gz
+sudo install -m 755 open-hf-2800-0.7.0-beta.2-linux-arm64/ohfd-decode /usr/local/bin/ohfd-decode</pre>
             <p class="small muted" style="margin-top:0.5rem;"><strong>Linux x86_64 (PC / Server):</strong></p>
-            <pre class="code-block">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.6.2-beta.2/open-hf-2800-0.6.2-beta.2-linux-x86_64.tar.gz
-tar xzf open-hf-2800-0.6.2-beta.2-linux-x86_64.tar.gz
-sudo install -m 755 open-hf-2800-0.6.2-beta.2-linux-x86_64/ohfd-decode /usr/local/bin/ohfd-decode</pre>
+            <pre class="code-block">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.7.0-beta.2/open-hf-2800-0.7.0-beta.2-linux-x86_64.tar.gz
+tar xzf open-hf-2800-0.7.0-beta.2-linux-x86_64.tar.gz
+sudo install -m 755 open-hf-2800-0.7.0-beta.2-linux-x86_64/ohfd-decode /usr/local/bin/ohfd-decode</pre>
             <p class="small muted" style="margin-top:0.45rem;">Quick 10-second offline sanity check with a <code>.wav</code> from <a href="/tx">ohfd.org/tx</a>: <code>ohfd-decode --wav YOURCALL_ohfd30_12000hz.wav --pretty</code></p>
             <details style="margin-top:0.55rem;">
               <summary class="small muted" style="cursor:pointer;">Building from source instead? (Requires Rust &ge; 1.87 via <code>rustup</code> &mdash; not Debian <code>apt install cargo</code>)</summary>
@@ -318,6 +318,7 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
   --rig "RX888 MkII" --antenna "Active Loop" \
   --pskreporter --sondehub --directory-url https://ohfd.org \
   --log-dir /var/lib/ohfd/logs</pre>
+            <p class="small muted" style="margin-top:0.45rem;"><strong>Multi-band SDRplay + KA9Q-radio walkthrough:</strong> See the <a href="https://github.com/NT7S/open-hf-2800/blob/main/docs/22-ohfd-skimmer-guide.md#example-skim-40-m-and-30-m-together-then-add-20-m" target="_blank" rel="noopener">40 m / 30 m / 20 m RSPduo + RSP1B guide</a> (complete <code>radiod</code> configs and loopback multicast setup).</p>
           </div>
           <div>
             <h3>SDRplay / SoapySDR (<code>soapy_ohfd.py</code>) &amp; RTL-SDR v4 (<code>rtl_fm</code>)</h3>
