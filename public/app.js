@@ -856,6 +856,7 @@ function init() {
   const initial = parsePathRoute(window.location.pathname);
   setRoute(initial.route, false, "", initial.stationCall);
   loadSkimmers();
+  hydrateLatestReleaseCommands();
   setInterval(() => {
     if (document.visibilityState === "visible") {
       loadSkimmers();
@@ -863,6 +864,50 @@ function init() {
       if (state.route === "station" && stationView) stationView.refreshIfActive();
     }
   }, 60000);
+}
+
+async function hydrateLatestReleaseCommands() {
+  const armEl = document.getElementById("dl-cmd-arm64");
+  const x64El = document.getElementById("dl-cmd-x86_64");
+  const tagEl = document.getElementById("dl-latest-tag");
+  if (!armEl && !x64El) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch("https://ohf2800.org/api/latest-release", { signal: controller.signal });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data?.ok || !data?.platforms) return;
+
+    const formatInstallSnippet = (entries, suffix) => {
+      if (!Array.isArray(entries)) return null;
+      const hit = entries.find((e) => e?.asset?.name?.endsWith(suffix));
+      const asset = hit?.asset;
+      if (
+        !asset ||
+        typeof asset.url !== "string" ||
+        !asset.url.startsWith("https://github.com/NT7S/open-hf-2800/releases/download/") ||
+        !/^[A-Za-z0-9._-]+\.tar\.gz$/.test(asset.name || "")
+      ) {
+        return null;
+      }
+      const dir = asset.name.replace(/\.tar\.gz$/, "");
+      return `curl -LO ${asset.url}\ntar xzf ${asset.name}\nsudo install -m 755 ${dir}/ohfd-decode /usr/local/bin/ohfd-decode`;
+    };
+
+    const armCmd = formatInstallSnippet(data.platforms.linux_arm64, "-linux-arm64.tar.gz");
+    const x64Cmd = formatInstallSnippet(data.platforms.linux_x86_64, "-linux-x86_64.tar.gz");
+    if (armEl && armCmd) armEl.textContent = armCmd;
+    if (x64El && x64Cmd) x64El.textContent = x64Cmd;
+    if (tagEl && typeof data.tag === "string" && /^v[0-9A-Za-z._-]+$/.test(data.tag)) {
+      tagEl.textContent = data.tag;
+    }
+  } catch {
+    // Keep static HTML fallback commands if offline or timed out
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 init();

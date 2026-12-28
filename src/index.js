@@ -12,6 +12,7 @@
  *   POST /api/v1/spot                — Opt-in decoded OHFD spot ingestion with server-side dedupe & km/mW
  *   GET  /badge/:call.svg            — Live embeddable SVG telemetry status badge (QRZ / README / blog)
  *   GET  /feed/:call.xml             — Atom 1.0 telemetry & spot feed (RSS / Home Assistant / ntfy)
+ *   GET  /dl/ohfd-decode-linux-<arch>.tar.gz — 302 redirect to latest release tarball (arm64 / x86_64)
  */
 
 import staticSkimmers from "../data/static_skimmers.json" with { type: "json" };
@@ -1085,7 +1086,7 @@ function withSecurityHeaders(response, pathname) {
       : "'self' 'unsafe-inline' https://cdn.jsdelivr.net";
     headers.set(
       "Content-Security-Policy",
-      `default-src 'self'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src 'self' data: https://server.arcgisonline.com; connect-src 'self'; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
+      `default-src 'self'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src 'self' data: https://server.arcgisonline.com; connect-src 'self' https://ohf2800.org; media-src 'self' blob:; base-uri 'self'; form-action 'self'`
     );
   }
   return new Response(response.body, {
@@ -1136,6 +1137,142 @@ async function withEdgeCache(request, ctx, ttlSec, producer) {
       statusText: cacheable.statusText,
       headers: outH,
     });
+  }
+  return resp;
+}
+
+const DL_FALLBACK_TAG = "v0.7.0-beta.2";
+const DL_FALLBACK_VER = DL_FALLBACK_TAG.replace(/^v/, "");
+const DL_ARCH_MAP = {
+  "/dl/ohfd-decode-linux-arm64.tar.gz": {
+    platformKey: "linux_arm64",
+    suffix: "-linux-arm64.tar.gz",
+    fallbackUrl: `https://github.com/NT7S/open-hf-2800/releases/download/${DL_FALLBACK_TAG}/open-hf-2800-${DL_FALLBACK_VER}-linux-arm64.tar.gz`,
+  },
+  "/dl/ohfd-decode-linux-x86_64.tar.gz": {
+    platformKey: "linux_x86_64",
+    suffix: "-linux-x86_64.tar.gz",
+    fallbackUrl: `https://github.com/NT7S/open-hf-2800/releases/download/${DL_FALLBACK_TAG}/open-hf-2800-${DL_FALLBACK_VER}-linux-x86_64.tar.gz`,
+  },
+};
+
+function isValidReleaseDownloadUrl(url, suffix) {
+  return (
+    typeof url === "string" &&
+    url.startsWith("https://github.com/NT7S/open-hf-2800/releases/download/") &&
+    url.endsWith(suffix)
+  );
+}
+
+async function fetchWithTimeout(fetcher, url, opts = {}, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetcher(url, { ...opts, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveLatestTarballUrl(spec, env) {
+  const fetcher = env.FETCH_FN || fetch;
+  const releaseApiUrl = env.LATEST_RELEASE_URL || "https://ohf2800.org/api/latest-release";
+  try {
+    const res = await fetchWithTimeout(
+      fetcher,
+      releaseApiUrl,
+      { headers: { "User-Agent": "ohfd.org-worker/1.0 (+https://ohfd.org)", Accept: "application/json" } },
+      3500
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const entries = data?.platforms?.[spec.platformKey];
+      if (Array.isArray(entries)) {
+        const hit = entries.find((e) => e?.asset?.name?.endsWith(spec.suffix));
+        if (isValidReleaseDownloadUrl(hit?.asset?.url, spec.suffix)) {
+          return { url: hit.asset.url, source: data.source || "ohf2800" };
+        }
+      }
+    }
+  } catch {
+    // Fall through to GitHub public Atom feed
+  }
+
+  const repo = env.GITHUB_REPO || "NT7S/open-hf-2800";
+  try {
+    const webHeaders = {
+      "User-Agent": "ohfd.org-worker/1.0 (+https://ohfd.org)",
+      Accept: "application/atom+xml, text/html",
+    };
+    const atomRes = await fetchWithTimeout(fetcher, `https://github.com/${repo}/releases.atom`, { headers: webHeaders }, 3500);
+    if (atomRes.ok) {
+      const xml = await atomRes.text();
+      const tagMatches = [...xml.matchAll(/\/releases\/tag\/([^"'<\s]+)/g)]
+        .map((m) => {
+          try {
+            return decodeURIComponent(m[1]);
+          } catch {
+            return m[1];
+          }
+        })
+        .filter((t) => t && !t.startsWith("preview-"));
+      for (const tag of [...new Set(tagMatches)].slice(0, 3)) {
+        const expRes = await fetchWithTimeout(
+          fetcher,
+          `https://github.com/${repo}/releases/expanded_assets/${encodeURIComponent(tag)}`,
+          { headers: webHeaders },
+          3500
+        );
+        if (!expRes.ok) continue;
+        const html = await expRes.text();
+        const escapedRepo = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(`href="(/${escapedRepo}/releases/download/[^"]+)"`, "g");
+        for (const m of html.matchAll(re)) {
+          const fullUrl = `https://github.com${m[1]}`;
+          if (isValidReleaseDownloadUrl(fullUrl, spec.suffix)) {
+            return { url: fullUrl, source: "github-atom" };
+          }
+        }
+      }
+    }
+  } catch {
+    // Fall through to static fallback
+  }
+
+  return { url: spec.fallbackUrl, source: "fallback" };
+}
+
+async function handleDownloadRedirect(pathname, env, ctx) {
+  const spec = DL_ARCH_MAP[pathname];
+  if (!spec) {
+    return jsonResponse({ ok: false, error: "Not found" }, 404);
+  }
+  const edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
+  const cacheKey = new Request(`https://ohfd.org/__dl_cache/v1${pathname}`);
+  if (edgeCache) {
+    const hit = await edgeCache.match(cacheKey);
+    if (hit) return hit;
+  }
+
+  const resolved = await resolveLatestTarballUrl(spec, env);
+  const ttl = resolved.source === "fallback" ? 60 : 600;
+  const resp = new Response(null, {
+    status: 302,
+    headers: {
+      Location: resolved.url,
+      "Cache-Control": `public, max-age=${ttl}`,
+      "X-Content-Type-Options": "nosniff",
+      "X-OHFD-Release-Source": resolved.source,
+    },
+  });
+
+  if (edgeCache) {
+    const putPromise = edgeCache.put(cacheKey, resp.clone());
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
   }
   return resp;
 }
@@ -1211,6 +1348,13 @@ export default {
         return await withEdgeCache(request, ctx, 60, () =>
           handleGetStationFeed(feedMatch[1], env, primaryHost, nowSec)
         );
+      }
+
+      if (url.pathname.startsWith("/dl/")) {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+        }
+        return await handleDownloadRedirect(url.pathname, env, ctx);
       }
 
       if (url.pathname.startsWith("/api/")) {

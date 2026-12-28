@@ -270,16 +270,17 @@ ohfd-decode --rate 12000 --format s16le --dial 14.085M \
         </div>
         <div class="grid-2">
           <div>
-            <h3>Headless SDR Host (Prebuilt &mdash; Zero Compile!)</h3>
+            <h3>Headless SDR Host (Prebuilt &mdash; Zero Compile! <span id="dl-latest-tag" class="mono">v0.7.0-beta.2</span>)</h3>
             <p class="small muted"><code>ohfd-decode</code> is a standalone static Rust binary (~1% CPU, zero GUI/ALSA/soundcard deps, glibc 2.35+). Grab the prebuilt binary for your platform (also bundled in <code>.deb</code>, Arch <code>.pkg.tar.zst</code>, macOS, and Windows releases at <a href="https://ohf2800.org/download" target="_blank" rel="noopener">ohf2800.org/download</a>):</p>
             <p class="small muted" style="margin-top:0.45rem;"><strong>Raspberry Pi 4/5 (Linux ARM64 &mdash; Bookworm / Trixie):</strong></p>
-            <pre class="code-block">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.7.0-beta.2/open-hf-2800-0.7.0-beta.2-linux-arm64.tar.gz
+            <pre class="code-block" id="dl-cmd-arm64">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.7.0-beta.2/open-hf-2800-0.7.0-beta.2-linux-arm64.tar.gz
 tar xzf open-hf-2800-0.7.0-beta.2-linux-arm64.tar.gz
 sudo install -m 755 open-hf-2800-0.7.0-beta.2-linux-arm64/ohfd-decode /usr/local/bin/ohfd-decode</pre>
             <p class="small muted" style="margin-top:0.5rem;"><strong>Linux x86_64 (PC / Server):</strong></p>
-            <pre class="code-block">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.7.0-beta.2/open-hf-2800-0.7.0-beta.2-linux-x86_64.tar.gz
+            <pre class="code-block" id="dl-cmd-x86_64">curl -LO https://github.com/NT7S/open-hf-2800/releases/download/v0.7.0-beta.2/open-hf-2800-0.7.0-beta.2-linux-x86_64.tar.gz
 tar xzf open-hf-2800-0.7.0-beta.2-linux-x86_64.tar.gz
 sudo install -m 755 open-hf-2800-0.7.0-beta.2-linux-x86_64/ohfd-decode /usr/local/bin/ohfd-decode</pre>
+            <p class="small muted" style="margin-top:0.45rem;">Always-latest redirect URLs for scripts: <a href="/dl/ohfd-decode-linux-arm64.tar.gz"><code>/dl/ohfd-decode-linux-arm64.tar.gz</code></a> &bull; <a href="/dl/ohfd-decode-linux-x86_64.tar.gz"><code>/dl/ohfd-decode-linux-x86_64.tar.gz</code></a></p>
             <p class="small muted" style="margin-top:0.45rem;">Quick 10-second offline sanity check with a <code>.wav</code> from <a href="/tx">ohfd.org/tx</a>: <code>ohfd-decode --wav YOURCALL_ohfd30_12000hz.wav --pretty</code></p>
             <details style="margin-top:0.55rem;">
               <summary class="small muted" style="cursor:pointer;">Building from source instead? (Requires Rust &ge; 1.87 via <code>rustup</code> &mdash; not Debian <code>apt install cargo</code>)</summary>

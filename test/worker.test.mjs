@@ -734,3 +734,115 @@ test("Multi-process skimmer heartbeats merge active bands without throttling eac
   const m30 = await postHb({ callsign: "NT7S", grid: "CN85kb", bands: ["30m"], dials_hz: [10134000], software: "ohf-modemd 0.6.2-beta.2", rig: "IC-705" });
   assert.deepEqual(m30.body.bands, ["30m"]);
 });
+
+test("Worker: /dl/ latest tarball redirects & CSP allows ohf2800.org release hydration", async () => {
+  const db = createMockD1();
+  const mockAssets = {
+    async fetch() {
+      return new Response("<!doctype html><html><body>OK</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    },
+  };
+
+  // 1. Primary path: ohf2800.org/api/latest-release JSON
+  const envApi = {
+    DB: db,
+    PRIMARY_HOST: "ohfd.org",
+    ASSETS: mockAssets,
+    FETCH_FN: async (url) => {
+      assert.equal(String(url), "https://ohf2800.org/api/latest-release");
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          source: "github-atom",
+          tag: "v0.7.5",
+          platforms: {
+            linux_arm64: [
+              {
+                asset: {
+                  name: "open-hf-2800-0.7.5-linux-arm64.tar.gz",
+                  url: "https://github.com/NT7S/open-hf-2800/releases/download/v0.7.5/open-hf-2800-0.7.5-linux-arm64.tar.gz",
+                },
+              },
+            ],
+            linux_x86_64: [
+              {
+                asset: {
+                  name: "open-hf-2800-0.7.5-linux-x86_64.tar.gz",
+                  url: "https://github.com/NT7S/open-hf-2800/releases/download/v0.7.5/open-hf-2800-0.7.5-linux-x86_64.tar.gz",
+                },
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+  };
+
+  const startRes = await worker.fetch(new Request("https://ohfd.org/start"), envApi);
+  assert.equal(startRes.status, 200);
+  assert.match(startRes.headers.get("Content-Security-Policy"), /connect-src 'self' https:\/\/ohf2800\.org/);
+
+  const armRes = await worker.fetch(new Request("https://ohfd.org/dl/ohfd-decode-linux-arm64.tar.gz"), envApi);
+  assert.equal(armRes.status, 302);
+  assert.equal(
+    armRes.headers.get("Location"),
+    "https://github.com/NT7S/open-hf-2800/releases/download/v0.7.5/open-hf-2800-0.7.5-linux-arm64.tar.gz"
+  );
+
+  const x64Res = await worker.fetch(new Request("https://ohfd.org/dl/ohfd-decode-linux-x86_64.tar.gz"), envApi);
+  assert.equal(x64Res.status, 302);
+  assert.equal(
+    x64Res.headers.get("Location"),
+    "https://github.com/NT7S/open-hf-2800/releases/download/v0.7.5/open-hf-2800-0.7.5-linux-x86_64.tar.gz"
+  );
+
+  // 2. Fallback to GitHub releases.atom when ohf2800.org is unreachable
+  const envAtom = {
+    DB: db,
+    PRIMARY_HOST: "ohfd.org",
+    ASSETS: mockAssets,
+    FETCH_FN: async (url) => {
+      const s = String(url);
+      if (s.includes("ohf2800.org")) throw new Error("unreachable");
+      if (s.endsWith("/releases.atom")) {
+        return new Response(
+          `<feed><entry><link href="https://github.com/NT7S/open-hf-2800/releases/tag/v0.7.9"/></entry></feed>`,
+          { status: 200 }
+        );
+      }
+      if (s.endsWith("/releases/expanded_assets/v0.7.9")) {
+        return new Response(
+          `<a href="/NT7S/open-hf-2800/releases/download/v0.7.9/open-hf-2800-0.7.9-linux-arm64.tar.gz">dl</a>`,
+          { status: 200 }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  };
+  const atomRes = await worker.fetch(new Request("https://ohfd.org/dl/ohfd-decode-linux-arm64.tar.gz"), envAtom);
+  assert.equal(atomRes.status, 302);
+  assert.equal(
+    atomRes.headers.get("Location"),
+    "https://github.com/NT7S/open-hf-2800/releases/download/v0.7.9/open-hf-2800-0.7.9-linux-arm64.tar.gz"
+  );
+
+  // 3. Static fallback when all upstreams fail + 404 on unknown /dl path
+  const envDown = {
+    DB: db,
+    PRIMARY_HOST: "ohfd.org",
+    ASSETS: mockAssets,
+    FETCH_FN: async () => {
+      throw new Error("offline");
+    },
+  };
+  const fbRes = await worker.fetch(new Request("https://ohfd.org/dl/ohfd-decode-linux-x86_64.tar.gz"), envDown);
+  assert.equal(fbRes.status, 302);
+  assert.match(fbRes.headers.get("Location"), /open-hf-2800-0\.7\.0-beta\.2-linux-x86_64\.tar\.gz$/);
+
+  const badDl = await worker.fetch(new Request("https://ohfd.org/dl/unknown.tar.gz"), envDown);
+  assert.equal(badDl.status, 404);
+});
