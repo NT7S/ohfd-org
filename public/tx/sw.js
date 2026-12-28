@@ -12,7 +12,7 @@
  *   - Never cache /api/ requests (pass straight through to network).
  */
 
-const CACHE_NAME = "ohfd-tx-v1";
+const CACHE_NAME = "ohfd-tx-v2";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
