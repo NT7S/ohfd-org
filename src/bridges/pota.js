@@ -31,6 +31,32 @@ const POTA_DIRECT_MODES = new Set([
 
 const POTA_DATA_MODES = new Set(["OHF500", "OHF2800", "JTTY", "OTHER"]);
 
+// Exact 21 legal amateur band segments from OHF-002 Schema 5 (OHFD_FREQ_SEGS)
+// Enables intentional cross-band HF/6m/2m/70cm self-spotting while rejecting non-amateur frequencies (M5).
+const OHFD_LEGAL_FREQ_SEGMENTS = [
+  [1800000, 2000000],     // 160m
+  [3500000, 4000000],     // 80m
+  [5250000, 5410000],     // 60m
+  [7000000, 7300000],     // 40m
+  [10100000, 10150000],   // 30m
+  [14000000, 14350000],   // 20m
+  [18068000, 18168000],   // 17m
+  [21000000, 21450000],   // 15m
+  [24890000, 24990000],   // 12m
+  [28000000, 28200000],   // 10m CW/Digi
+  [28300000, 28500000],   // 10m SSB
+  [29500000, 29700000],   // 10m FM
+  [50000000, 50150000],   // 6m CW/SSB
+  [50250000, 50350000],   // 6m Digi/SSB
+  [52500000, 52600000],   // 6m FM
+  [144000000, 144350000], // 2m Weak-Sig
+  [145200000, 145600000], // 2m FM R1/R3
+  [146400000, 146600000], // 2m FM R2
+  [147420000, 147585000], // 2m FM R2 upper
+  [433400000, 433600000], // 70cm FM R1
+  [446000000, 446100000], // 70cm FM R2
+];
+
 const DEFAULT_SAME_COOLDOWN_SEC = 300;        // 5 min for identical (activator, ref, freq, mode)
 const DEFAULT_QSY_COOLDOWN_SEC = 60;          // 60 s for QSY or QRT transition
 const DEFAULT_SKIMMER_ONLINE_SEC = 3600;      // skimmer must have heartbeated within 60 min
@@ -73,6 +99,13 @@ export function getPotaConfig(env) {
       .filter(Boolean)
   );
 
+  const canarySkimmers = new Set(
+    String(env?.POTA_CANARY_SKIMMERS || "")
+      .split(",")
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean)
+  );
+
   const trustedSkimmers = new Set(
     String(env?.POTA_TRUSTED_SKIMMERS || "")
       .split(",")
@@ -87,13 +120,15 @@ export function getPotaConfig(env) {
   const apiBase = String(env?.POTA_API_BASE || "https://api.pota.app").replace(/\/+$/, "");
   const sinkUrl = String(env?.POTA_BRIDGE_URL || "").trim();
 
-  const defaultMinAge = mode === "live" ? 1800 : 0;
+  // Enforce 1800s anti-Sybil skimmer age floor on ALL outbound-POSTing modes (canary, sink, live) (M1)
+  const defaultMinAge = mode === "dry_run" || mode === "off" ? 0 : 1800;
 
   return {
     mode,
     apiBase,
     sinkUrl,
     canaryCalls,
+    canarySkimmers,
     trustedSkimmers,
     forceTestPark,
     sameCooldownSec: parsePositiveInt(env?.POTA_SAME_COOLDOWN_SEC, DEFAULT_SAME_COOLDOWN_SEC, 10, 3600),
@@ -113,6 +148,7 @@ export function getPotaConfig(env) {
       120
     ),
     minSkimmerAgeSec: parseNonNegativeInt(env?.POTA_MIN_SKIMMER_AGE_SEC, defaultMinAge, 86400),
+    maxGridDistKm: parseNonNegativeInt(env?.POTA_MAX_GRID_DIST_KM, 0, 20000),
     skimmerOnlineSec: parsePositiveInt(env?.POTA_SKIMMER_ONLINE_SEC, DEFAULT_SKIMMER_ONLINE_SEC, 60, 86400),
     cbErrorThreshold: parsePositiveInt(env?.POTA_CB_ERROR_THRESHOLD, DEFAULT_CB_ERROR_THRESHOLD, 1, 20),
     cbCooldownSec: parsePositiveInt(env?.POTA_CB_COOLDOWN_SEC, DEFAULT_CB_COOLDOWN_SEC, 30, 86400),
@@ -157,11 +193,20 @@ export function extractExplicitPotaRef(telemetry) {
   return null;
 }
 
+export function isLegalOhfdSpotFreq(freqHz) {
+  if (!Number.isFinite(freqHz)) return false;
+  for (const [lo, hi] of OHFD_LEGAL_FREQ_SEGMENTS) {
+    if (freqHz >= lo && freqHz <= hi) return true;
+  }
+  return false;
+}
+
 /**
  * Format operating frequency in Hz as canonical POTA kHz string (e.g. 14062300 -> "14062.3", 14062000 -> "14062").
+ * Strictly validates against the 21 legal amateur band segments in OHF-002 Schema 5.
  */
 export function formatFreqKhz(freqHz) {
-  if (!Number.isFinite(freqHz) || freqHz < 1800000 || freqHz > 450000000) return null;
+  if (!isLegalOhfdSpotFreq(freqHz)) return null;
   const tenthsKhz = Math.round(freqHz / 100);
   if (tenthsKhz % 10 === 0) {
     return String(tenthsKhz / 10);
@@ -252,17 +297,33 @@ export function buildPotaPayload({ activator, reference, freqKhz, potaMode, isQr
 }
 
 /**
- * Validate sink URL to prevent accidental SSRF or pointing sink mode at pota.app.
+ * Validate sink URL to allow ONLY public HTTPS hostnames (blocks pota.app, IPv4/IPv6 literals,
+ * loopback, RFC1918, link-local, and local/internal domains) (M6).
  */
 export function isSafeSinkUrl(urlStr) {
   if (!urlStr) return false;
   try {
     const u = new URL(urlStr);
+    if (u.protocol !== "https:") return false;
+    if (u.username || u.password) return false;
     const host = u.hostname.toLowerCase().replace(/\.+$/, "");
-    if (!host || host === "pota.app" || host.endsWith(".pota.app")) return false;
-    if (u.protocol === "https:") return true;
-    if (u.protocol === "http:" && (host === "127.0.0.1" || host === "localhost")) return true;
-    return false;
+    if (!host || !host.includes(".")) return false;
+    // Reject all IPv6 literals ([::1], etc.) and bare IPv4 literals (127.0.0.1, 10.x, 169.254.x, etc.)
+    if (host.startsWith("[") || host.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+      return false;
+    }
+    if (
+      host === "pota.app" ||
+      host.endsWith(".pota.app") ||
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      host.endsWith(".arpa")
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -272,7 +333,7 @@ async function fetchWithTimeout(fetcher, url, opts, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetcher(url, { ...opts, signal: controller.signal });
+    return await fetcher(url, { ...opts, redirect: "error", signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
@@ -578,6 +639,8 @@ async function validateParkCached(db, fetcher, cfg, reference, rxCall, nowSec) {
   }
 
   let data = null;
+  let exists = false;
+  let active = 0;
   if (res.status === 200) {
     try {
       data = await res.json();
@@ -590,7 +653,27 @@ async function validateParkCached(db, fetcher, cfg, reference, rxCall, nowSec) {
         publicSummary: "park_lookup_invalid_json",
       };
     }
-    if (data !== null && (typeof data !== "object" || Array.isArray(data))) {
+    if (data === null) {
+      // Valid POTA "park not found" response (200 null) -> negative-cache for 1h
+      exists = false;
+      active = 0;
+    } else if (typeof data === "object" && !Array.isArray(data)) {
+      // Strict schema validation on 200 object: require matching reference AND explicit active field (L2)
+      const respRef = typeof data.reference === "string" ? data.reference.trim().toUpperCase() : "";
+      const hasValidActive =
+        data.active === 0 || data.active === 1 || typeof data.active === "boolean";
+      if (respRef !== reference || !hasValidActive) {
+        return {
+          ok: false,
+          transient: true,
+          immediateTrip: false,
+          status: 200,
+          publicSummary: "park_lookup_unexpected_shape",
+        };
+      }
+      exists = true;
+      active = data.active === 1 || data.active === true ? 1 : 0;
+    } else {
       return {
         ok: false,
         transient: true,
@@ -603,8 +686,6 @@ async function validateParkCached(db, fetcher, cfg, reference, rxCall, nowSec) {
     await cancelBodyQuietly(res);
   }
 
-  const exists = Boolean(data && typeof data === "object" && typeof data.reference === "string" && data.reference);
-  const active = exists && (data.active === 1 || data.active === true) ? 1 : 0;
   const name = exists && typeof data.name === "string" ? data.name.slice(0, 120) : "";
   const grid6 = exists && typeof data.grid6 === "string" ? data.grid6.slice(0, 8) : null;
   const lat = exists && typeof data.latitude === "number" && Number.isFinite(data.latitude) ? data.latitude : null;
@@ -766,10 +847,9 @@ export async function processPotaSpot({ spot, ipHash, env, nowSec, logEvent }) {
     }
   }
 
-  // Canary callsign allowlist check
+  // Canary allowlist check: exact normalized activator match (no baseCall wildcard) + optional reporter allowlist (M2)
   if (cfg.mode === "canary") {
-    const baseCall = activator.split("/")[0];
-    if (!cfg.canaryCalls.has(activator) && !cfg.canaryCalls.has(baseCall)) {
+    if (!cfg.canaryCalls.has(activator)) {
       await recordBridgeLog(env.DB, {
         ts: nowSec,
         bridge_mode: cfg.mode,
@@ -778,6 +858,18 @@ export async function processPotaSpot({ spot, ipHash, env, nowSec, logEvent }) {
         reference: rawRef,
         outcome: "rejected_canary",
         detail: "activator not in canary allowlist",
+      });
+      return { action: "rejected_canary" };
+    }
+    if (cfg.canarySkimmers.size > 0 && !cfg.canarySkimmers.has(String(spot.rx_call || "").toUpperCase())) {
+      await recordBridgeLog(env.DB, {
+        ts: nowSec,
+        bridge_mode: cfg.mode,
+        tx_call: activator,
+        rx_call: spot.rx_call,
+        reference: rawRef,
+        outcome: "rejected_canary",
+        detail: "skimmer not in canary skimmer allowlist",
       });
       return { action: "rejected_canary" };
     }
@@ -929,7 +1021,7 @@ export async function processPotaSpot({ spot, ipHash, env, nowSec, logEvent }) {
       }
       if (park.transient) {
         await recordUpstreamFailure(env.DB, cfg, nowSec, {
-          immediateTrip: Boolean(park.immediateTrip),
+          immediateTrip: Boolean(park.immediateTrip) || Boolean(cbCheck.halfOpenProbe),
           publicSummary: park.publicSummary,
         });
         logEvent?.("error", "pota_park_lookup_error", {
@@ -972,6 +1064,21 @@ export async function processPotaSpot({ spot, ipHash, env, nowSec, logEvent }) {
       const txPos = gridToLatLon(spot.tx_grid);
       if (txPos) {
         const km = distanceKm(txPos.lat, txPos.lon, park.lat, park.lon);
+        if (cfg.maxGridDistKm > 0 && km > cfg.maxGridDistKm) {
+          await releaseClaim(env.DB, claimKey, nowSec, claim.prevRow);
+          await recordBridgeLog(env.DB, {
+            ts: nowSec,
+            bridge_mode: cfg.mode,
+            tx_call: activator,
+            rx_call: spot.rx_call,
+            reference: targetRef,
+            freq_khz: freqKhz,
+            spot_mode: claimMode,
+            outcome: "rejected_invalid_payload",
+            detail: `grid_dist_exceeded=${km}km`,
+          });
+          return { action: "rejected_invalid_payload" };
+        }
         if (km > PARK_DIST_WARN_KM) {
           distNote = `grid_dist_warn=${km}km`;
         }
@@ -1156,7 +1263,12 @@ export async function processPotaSpot({ spot, ipHash, env, nowSec, logEvent }) {
     errSnippet = "";
   }
   const publicSummary = `post_http_${postRes.status}`;
-  const isImmediateTrip = postRes.status === 401 || postRes.status === 403 || postRes.status === 429;
+  // Re-open breaker immediately on 401/403/429 OR any non-2xx during a half-open probe (M3)
+  const isImmediateTrip =
+    postRes.status === 401 ||
+    postRes.status === 403 ||
+    postRes.status === 429 ||
+    Boolean(cbCheck.halfOpenProbe);
   if (isImmediateTrip || postRes.status >= 500) {
     await recordUpstreamFailure(env.DB, cfg, nowSec, {
       immediateTrip: isImmediateTrip,

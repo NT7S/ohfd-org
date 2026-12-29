@@ -1145,12 +1145,25 @@ test("POTA bridge helpers: ref extraction, kHz formatting, mode mapping, and Opt
   assert.equal(extractExplicitPotaRef({ activity: "POTA-1234" }), null);
 
   assert.equal(isSafeSinkUrl("https://sink.example.com/pota"), true);
-  assert.equal(isSafeSinkUrl("http://127.0.0.1:8788/sink"), true);
+  assert.equal(isSafeSinkUrl("http://127.0.0.1:8788/sink"), false);
+  assert.equal(isSafeSinkUrl("https://127.0.0.1/sink"), false);
+  assert.equal(isSafeSinkUrl("https://[::1]/sink"), false);
+  assert.equal(isSafeSinkUrl("https://169.254.169.254/latest"), false);
+  assert.equal(isSafeSinkUrl("https://10.0.0.1/sink"), false);
+  assert.equal(isSafeSinkUrl("https://internal.local/sink"), false);
   assert.equal(isSafeSinkUrl("http://example.com/pota"), false);
   assert.equal(isSafeSinkUrl("https://pota.app/spot"), false);
   assert.equal(isSafeSinkUrl("https://api.pota.app./spot"), false);
   assert.equal(getPotaConfig({ POTA_BRIDGE_MODE: "live" }).minSkimmerAgeSec, 1800);
+  assert.equal(getPotaConfig({ POTA_BRIDGE_MODE: "canary" }).minSkimmerAgeSec, 1800);
+  assert.equal(getPotaConfig({ POTA_BRIDGE_MODE: "sink" }).minSkimmerAgeSec, 1800);
   assert.equal(getPotaConfig({ POTA_BRIDGE_MODE: "dry_run" }).minSkimmerAgeSec, 0);
+
+  // M5: Legal cross-band amateur frequencies allowed; non-amateur frequencies rejected
+  assert.equal(formatFreqKhz(144200000), "144200");
+  assert.equal(formatFreqKhz(50125000), "50125");
+  assert.equal(formatFreqKhz(100500000), null); // FM broadcast rejected
+  assert.equal(formatFreqKhz(121500000), null); // Aviation guard rejected
 
   assert.equal(formatFreqKhz(14062300), "14062.3");
   assert.equal(formatFreqKhz(14062000), "14062");
@@ -1354,7 +1367,7 @@ test("POTA bridge chaos: invalid/inactive park cache, canary K-TEST, QSY/QRT, ra
   const ipHash = skRow.last_ip_hash;
   const t0 = Math.floor(Date.now() / 1000);
 
-  // 1. Canary rejects non-allowlisted activator before touching upstream
+  // 1. Canary rejects non-allowlisted activator AND baseCall suffix wildcard NT7S/M (M2)
   const rCanary = await processPotaSpot({
     spot: {
       tx_call: "W1AW",
@@ -1368,9 +1381,40 @@ test("POTA bridge chaos: invalid/inactive park cache, canary K-TEST, QSY/QRT, ra
     nowSec: t0,
   });
   assert.equal(rCanary.action, "rejected_canary");
+
+  const rSuffix = await processPotaSpot({
+    spot: {
+      tx_call: "NT7S/M",
+      rx_call: "AA0NT",
+      tier: "OHFD30",
+      snr_db: -14,
+      telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+    },
+    ipHash,
+    env: baseEnv,
+    nowSec: t0,
+  });
+  assert.equal(rSuffix.action, "rejected_canary", "canary allowlist must match exact normalized activator (M2)");
   assert.equal(mock.posts.length, 0);
 
-  // 2. Canary allows NT7S/P and forces reference to K-TEST
+  // 1b. Canary enforces 1800s skimmer age floor by default (M1)
+  const rCanaryTooNew = await processPotaSpot({
+    spot: {
+      tx_call: "NT7S/P",
+      rx_call: "AA0NT",
+      tier: "OHFD30",
+      snr_db: -14,
+      tx_grid: "CN85kc",
+      telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+    },
+    ipHash,
+    env: baseEnv,
+    nowSec: t0,
+  });
+  assert.equal(rCanaryTooNew.action, "rejected_untrusted_skimmer", "canary must enforce 1800s skimmer age floor (M1)");
+
+  // 2. Age AA0NT past 1800s -> canary allows NT7S/P and forces reference to K-TEST
+  db.raw.prepare("UPDATE skimmers SET first_seen_ts = ? WHERE callsign = 'AA0NT'").run(t0 - 3600);
   const rKtest = await processPotaSpot({
     spot: {
       tx_call: "NT7S/P",
@@ -1390,6 +1434,7 @@ test("POTA bridge chaos: invalid/inactive park cache, canary K-TEST, QSY/QRT, ra
 
   // 3. Live mode anti-Sybil age floor blocks brand-new skimmer until >=1800s old (or trusted)
   const liveEnv = { ...baseEnv, POTA_BRIDGE_MODE: "live", POTA_FORCE_TEST_PARK: "0" };
+  db.raw.prepare("UPDATE skimmers SET first_seen_ts = ? WHERE callsign = 'AA0NT'").run(t0);
   const rTooNewSkimmer = await processPotaSpot({
     spot: {
       tx_call: "NT7S/P",
@@ -1821,4 +1866,150 @@ test("POTA bridge review hardening: H1-H6, M1-M5, sink happy path, 3x500 & half-
   assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_bridge_log WHERE ts = 1000").get().c, 0);
   assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_bridge_claims WHERE claim_key = 'pota|OLD|US-1'").get().c, 0);
   assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM pota_park_cache WHERE reference = 'US-OLD'").get().c, 0);
+});
+
+test("POTA bridge Grok review hardening: H1 NULL last_ip_hash, M3 400/422 half-open, M4 dormant token claim, L2 strict 200, L4 XFF-only", async () => {
+  const db = createMockD1();
+  const mock = { parkGets: [], posts: [], parkResponses: {} };
+  const env = {
+    ...createEnv(db),
+    POTA_BRIDGE_MODE: "live",
+    POTA_CB_ERROR_THRESHOLD: "3",
+    POTA_CB_COOLDOWN_SEC: "900",
+    FETCH_FN: makeMockPotaFetch(mock),
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // H1: Legacy row with NULL last_ip_hash and 24h age CANNOT be token-claimed by an attacker,
+  // and filling NULL last_ip_hash resets first_seen_ts = nowSec so it cannot inherit 24h age!
+  await registerSkimmer(env, "K7NULL", "198.51.100.1");
+  db.raw
+    .prepare("UPDATE skimmers SET last_ip_hash = NULL, first_seen_ts = ?, band_ts_json = '{}' WHERE callsign = 'K7NULL'")
+    .run(nowSec - 86400);
+
+  const claimNullAttempt = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" },
+      body: JSON.stringify({ callsign: "K7NULL", grid: "EM18ig", bands: ["30m"], token: "steal-null-row" }),
+    }),
+    env
+  );
+  assert.equal(claimNullAttempt.status, 403, "NULL last_ip_hash row must reject token claim (H1)");
+
+  const fillNull = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" },
+      body: JSON.stringify({ callsign: "K7NULL", grid: "EM18ig", bands: ["30m"] }),
+    }),
+    env
+  );
+  assert.equal(fillNull.status, 200);
+  const nullRow = db.raw.prepare("SELECT first_seen_ts, last_ip_hash, token_hash FROM skimmers WHERE callsign = 'K7NULL'").get();
+  assert.ok(nullRow.first_seen_ts >= nowSec - 2, "filling NULL last_ip_hash must reset first_seen_ts (H1)");
+  assert.equal(nullRow.token_hash, null);
+
+  // Attacker immediately trying to bridge on K7NULL is blocked by 1800s age floor!
+  const rNullBridge = await processPotaSpot({
+    spot: { tx_call: "NT7S/P", rx_call: "K7NULL", tier: "OHFD30", snr_db: -12, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    ipHash: nullRow.last_ip_hash,
+    env,
+    nowSec,
+  });
+  assert.equal(rNullBridge.action, "rejected_untrusted_skimmer");
+
+  // M4: Dormant unclaimed skimmer (>1h offline) from a new IP CANNOT be token-claimed (403)
+  db.raw
+    .prepare("UPDATE skimmers SET last_seen_ts = ?, band_ts_json = '{}' WHERE callsign = 'K7NULL'")
+    .run(nowSec - 5000);
+  const dormantClaim = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.88" },
+      body: JSON.stringify({ callsign: "K7NULL", grid: "EM18ig", bands: ["20m"], token: "hijack-dormant" }),
+    }),
+    env
+  );
+  assert.equal(dormantClaim.status, 403, "dormant unclaimed callsign cannot be token-claimed from a new IP (M4)");
+
+  // L4: Spot with ONLY X-Forwarded-For (no CF-Connecting-IP) fails closed
+  await registerSkimmer(env, "K7CFIP", "198.51.100.77");
+  db.raw.prepare("UPDATE skimmers SET first_seen_ts = ? WHERE callsign = 'K7CFIP'").run(nowSec - 3600);
+  const xffSpot = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.77" },
+      body: JSON.stringify({
+        tx_call: "NT7S/P",
+        tier: "OHFD30",
+        schema_id: 5,
+        telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+        rx_call: "K7CFIP",
+        rx_grid: "EM18ig",
+        freq_hz: 14087600,
+        snr_db: -15,
+      }),
+    }),
+    env
+  );
+  assert.equal(xffSpot.status, 201);
+  assert.equal(mock.posts.length, 0, "X-Forwarded-For without CF-Connecting-IP must fail closed (L4)");
+
+  // L2: Strict 200 park JSON shape (empty {} or mismatched ref or missing active MUST NOT poison cache)
+  const ipHash = db.raw.prepare("SELECT last_ip_hash FROM skimmers WHERE callsign = 'K7CFIP'").get().last_ip_hash;
+  mock.parkResponses["US-5551"] = { status: 200, body: {} };
+  mock.parkResponses["US-5552"] = { status: 200, body: { reference: "US-9999", name: "Wrong", active: 1 } };
+  mock.parkResponses["US-5553"] = { status: 200, body: { reference: "US-5553", name: "MissingActive" } };
+  for (const num of [5551, 5552, 5553]) {
+    const rBadPark = await processPotaSpot({
+      spot: { tx_call: "NT7S/P", rx_call: "K7CFIP", tier: "OHFD30", snr_db: -12, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: num } },
+      ipHash,
+      env: { ...env, POTA_CB_ERROR_THRESHOLD: "10" },
+      nowSec,
+    });
+    assert.equal(rBadPark.action, "upstream_error");
+    assert.equal(
+      db.raw.prepare("SELECT * FROM pota_park_cache WHERE reference = ?").get(`US-${num}`),
+      undefined,
+      `weak 200 body for US-${num} must not poison pota_park_cache (L2)`
+    );
+  }
+
+  // M3: Half-open probe getting POST 400 or 422 MUST re-open breaker for full cbCooldownSec (900s)
+  db.raw.prepare("DELETE FROM bridge_state").run();
+  db.raw
+    .prepare("INSERT INTO bridge_state (bridge, consecutive_errors, open_until_ts, last_error, updated_ts) VALUES ('pota', 3, ?, 'post_http_429', ?)")
+    .run(nowSec - 1, nowSec - 901);
+  mock.postHandler = () => new Response("Unprocessable Entity", { status: 422 });
+  const rProbe422 = await processPotaSpot({
+    spot: { tx_call: "W7P422", rx_call: "K7CFIP", tier: "OHFD30", snr_db: -12, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    ipHash,
+    env,
+    nowSec,
+  });
+  assert.equal(rProbe422.action, "upstream_error");
+  const cbAfter422 = db.raw.prepare("SELECT open_until_ts FROM bridge_state WHERE bridge = 'pota'").get();
+  assert.ok(cbAfter422.open_until_ts >= nowSec + 900, "half-open probe 422 must re-open breaker for full cooldown (M3)");
+
+  // Verify redirect: "error" is enforced on outbound fetch (M6)
+  let capturedRedirect = null;
+  const redirEnv = {
+    ...env,
+    POTA_BRIDGE_MODE: "sink",
+    POTA_BRIDGE_URL: "https://sink.example.com/pota",
+    FETCH_FN: async (url, opts) => {
+      capturedRedirect = opts?.redirect;
+      return new Response(JSON.stringify({ spotId: 1 }), { status: 200 });
+    },
+  };
+  db.raw.prepare("DELETE FROM bridge_state").run();
+  const rRedirCheck = await processPotaSpot({
+    spot: { tx_call: "W7REDR", rx_call: "K7CFIP", tier: "OHFD30", snr_db: -12, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    ipHash,
+    env: redirEnv,
+    nowSec,
+  });
+  assert.equal(rRedirCheck.action, "bridged_ok");
+  assert.equal(capturedRedirect, "error", "bridge fetch must pass redirect: 'error' (M6)");
 });

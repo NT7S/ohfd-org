@@ -112,15 +112,13 @@ async function checkRateLimit(db, key, limit, windowSec, nowSec) {
 }
 
 async function getClientIpInfo(request) {
-  const ip =
-    request.headers.get("CF-Connecting-IP") ||
-    request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
-    "";
-  if (!ip) {
-    return { rateKeyHash: await sha256Hex("ohfd-ip-v1:unknown"), verifiedHash: null };
-  }
-  const h = await sha256Hex(`ohfd-ip-v1:${ip}`);
-  return { rateKeyHash: h, verifiedHash: h };
+  const cfIp = request.headers.get("CF-Connecting-IP")?.trim() || "";
+  const xffIp = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || "";
+  const rateIp = cfIp || xffIp || "unknown";
+  const rateKeyHash = await sha256Hex(`ohfd-ip-v1:${rateIp}`);
+  // Only trust Cloudflare's edge-injected CF-Connecting-IP for skimmer origin verification (L4)
+  const verifiedHash = cfIp ? rateKeyHash : null;
+  return { rateKeyHash, verifiedHash };
 }
 
 function computeSkimmerStatus(lastSeenTs, nowSec) {
@@ -397,13 +395,14 @@ async function handlePostHeartbeat(request, env, nowSec) {
       return jsonResponse({ ok: false, error: "Invalid station token" }, 403);
     }
     tokenVerified = true;
-  } else {
-    // Prevent unclaimed-skimmer hijacking while actively online from another IP
-    const ipChanged =
-      Boolean(existing?.last_ip_hash) &&
-      Boolean(ipInfo.verifiedHash) &&
-      existing.last_ip_hash !== ipInfo.verifiedHash;
-    if (ipChanged && nowSec - Number(existing.last_seen_ts || 0) <= STALE_WINDOW_SEC) {
+  } else if (existing) {
+    // Existing unclaimed row: guard against hijacking online rows, NULL last_ip_hash rows,
+    // and unauthorized token-claiming from a different IP (H1, M4).
+    const hasPriorIp = Boolean(existing.last_ip_hash);
+    const sameKnownIp = hasPriorIp && Boolean(ipInfo.verifiedHash) && existing.last_ip_hash === ipInfo.verifiedHash;
+    const isRecentlyActive = nowSec - Number(existing.last_seen_ts || 0) <= STALE_WINDOW_SEC;
+
+    if (hasPriorIp && !sameKnownIp && isRecentlyActive) {
       return jsonResponse(
         {
           ok: false,
@@ -413,8 +412,23 @@ async function handlePostHeartbeat(request, env, nowSec) {
       );
     }
     if (hb.token) {
+      if (!sameKnownIp) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "Station token may only be claimed from the skimmer's established IP address",
+          },
+          403
+        );
+      }
       tokenHashToStore = await sha256Hex(hb.token);
     }
+  } else if (hb.token) {
+    // Brand-new callsign: require a verified client IP to claim a station token on initial registration
+    if (!ipInfo.verifiedHash) {
+      return jsonResponse({ ok: false, error: "Verified client IP required to claim station token" }, 403);
+    }
+    tokenHashToStore = await sha256Hex(hb.token);
   }
 
   // Merge active per-band heartbeats so multi-process skimmers (e.g. separate ohfd-decode
@@ -485,15 +499,14 @@ async function handlePostHeartbeat(request, env, nowSec) {
   ].sort((a, b) => a - b);
   const finalDials = mergedDials.length > 0 ? mergedDials : hb.dials_hz;
 
-  // Reset first_seen_ts if an unclaimed skimmer reappears from a brand-new IP after going offline
-  // so it cannot inherit historical trust age from a prior station.
-  const unclaimedDormantIpChange =
+  // Reset first_seen_ts whenever an unclaimed row transitions from NULL last_ip_hash
+  // OR reappears from a different IP after going dormant, so it can never inherit prior trust age (H1, M4).
+  const unclaimedOriginChanged =
     Boolean(existing) &&
     !existing.token_hash &&
-    Boolean(existing.last_ip_hash) &&
     Boolean(ipInfo.verifiedHash) &&
-    existing.last_ip_hash !== ipInfo.verifiedHash;
-  const firstSeenToStore = unclaimedDormantIpChange
+    (!existing.last_ip_hash || existing.last_ip_hash !== ipInfo.verifiedHash);
+  const firstSeenToStore = unclaimedOriginChanged
     ? nowSec
     : Number(existing?.first_seen_ts || nowSec);
 
