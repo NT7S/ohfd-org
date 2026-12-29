@@ -396,27 +396,28 @@ async function handlePostHeartbeat(request, env, nowSec) {
     }
     tokenVerified = true;
   } else if (existing) {
-    // Existing unclaimed row: guard against hijacking online rows, NULL last_ip_hash rows,
-    // and unauthorized token-claiming from a different IP (H1, M4).
+    // Existing unclaimed row: guard against hijacking online rows (including NULL last_ip_hash),
+    // and prevent 2-step token takeover after dormant IP changes (H1, M4).
     const hasPriorIp = Boolean(existing.last_ip_hash);
     const sameKnownIp = hasPriorIp && Boolean(ipInfo.verifiedHash) && existing.last_ip_hash === ipInfo.verifiedHash;
     const isRecentlyActive = nowSec - Number(existing.last_seen_ts || 0) <= STALE_WINDOW_SEC;
 
-    if (hasPriorIp && !sameKnownIp && isRecentlyActive) {
+    if (!sameKnownIp && isRecentlyActive) {
       return jsonResponse(
         {
           ok: false,
-          error: "Active skimmer callsign is currently online from another IP; set a station token to move hosts",
+          error: "Active skimmer callsign cannot be updated from an unverified or different IP; set a station token before moving hosts",
         },
         403
       );
     }
     if (hb.token) {
-      if (!sameKnownIp) {
+      const establishedOnSameIp = sameKnownIp && nowSec - Number(existing.first_seen_ts || nowSec) >= 86400;
+      if (!establishedOnSameIp) {
         return jsonResponse(
           {
             ok: false,
-            error: "Station token may only be claimed from the skimmer's established IP address",
+            error: "Station token may only be claimed on an existing callsign after 24h continuous operation on the same IP",
           },
           403
         );

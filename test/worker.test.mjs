@@ -1145,6 +1145,7 @@ test("POTA bridge helpers: ref extraction, kHz formatting, mode mapping, and Opt
   assert.equal(extractExplicitPotaRef({ activity: "POTA-1234" }), null);
 
   assert.equal(isSafeSinkUrl("https://sink.example.com/pota"), true);
+  assert.equal(isSafeSinkUrl("https://localtest.me/sink"), false);
   assert.equal(isSafeSinkUrl("http://127.0.0.1:8788/sink"), false);
   assert.equal(isSafeSinkUrl("https://127.0.0.1/sink"), false);
   assert.equal(isSafeSinkUrl("https://[::1]/sink"), false);
@@ -1154,6 +1155,7 @@ test("POTA bridge helpers: ref extraction, kHz formatting, mode mapping, and Opt
   assert.equal(isSafeSinkUrl("http://example.com/pota"), false);
   assert.equal(isSafeSinkUrl("https://pota.app/spot"), false);
   assert.equal(isSafeSinkUrl("https://api.pota.app./spot"), false);
+  assert.equal(getPotaConfig({ POTA_API_BASE: "https://127.0.0.1" }).apiBase, "https://api.pota.app");
   assert.equal(getPotaConfig({ POTA_BRIDGE_MODE: "live" }).minSkimmerAgeSec, 1800);
   assert.equal(getPotaConfig({ POTA_BRIDGE_MODE: "canary" }).minSkimmerAgeSec, 1800);
   assert.equal(getPotaConfig({ POTA_BRIDGE_MODE: "sink" }).minSkimmerAgeSec, 1800);
@@ -1674,7 +1676,8 @@ test("POTA bridge review hardening: H1-H6, M1-M5, sink happy path, 3x500 & half-
   });
   assert.equal(untrustedNew.action, "rejected_untrusted_skimmer", "unclaimed skimmer in POTA_TRUSTED_SKIMMERS must not bypass age floor");
 
-  // Claim W7TRST with a token, then immediately move IP within 240s -> last_ip_hash updates immediately!
+  // Claim W7TRST after 24h continuous operation on same IP, then immediately move IP within 240s -> last_ip_hash updates!
+  db.raw.prepare("UPDATE skimmers SET first_seen_ts = ? WHERE callsign = 'W7TRST'").run(nowSec - 90000);
   const claimHb = await worker.fetch(
     new Request("https://ohfd.org/api/v1/heartbeat", {
       method: "POST",
@@ -1880,8 +1883,7 @@ test("POTA bridge Grok review hardening: H1 NULL last_ip_hash, M3 400/422 half-o
   };
   const nowSec = Math.floor(Date.now() / 1000);
 
-  // H1: Legacy row with NULL last_ip_hash and 24h age CANNOT be token-claimed by an attacker,
-  // and filling NULL last_ip_hash resets first_seen_ts = nowSec so it cannot inherit 24h age!
+  // H1: Online legacy row with NULL last_ip_hash REJECTS BOTH token AND tokenless takeover (403)!
   await registerSkimmer(env, "K7NULL", "198.51.100.1");
   db.raw
     .prepare("UPDATE skimmers SET last_ip_hash = NULL, first_seen_ts = ?, band_ts_json = '{}' WHERE callsign = 'K7NULL'")
@@ -1895,9 +1897,9 @@ test("POTA bridge Grok review hardening: H1 NULL last_ip_hash, M3 400/422 half-o
     }),
     env
   );
-  assert.equal(claimNullAttempt.status, 403, "NULL last_ip_hash row must reject token claim (H1)");
+  assert.equal(claimNullAttempt.status, 403, "online NULL last_ip_hash row must reject token claim (H1)");
 
-  const fillNull = await worker.fetch(
+  const tokenlessOnlineNull = await worker.fetch(
     new Request("https://ohfd.org/api/v1/heartbeat", {
       method: "POST",
       headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" },
@@ -1905,10 +1907,47 @@ test("POTA bridge Grok review hardening: H1 NULL last_ip_hash, M3 400/422 half-o
     }),
     env
   );
-  assert.equal(fillNull.status, 200);
+  assert.equal(tokenlessOnlineNull.status, 403, "online NULL last_ip_hash row must reject tokenless takeover (H1)");
+
+  // Once dormant (>60m offline), tokenless heartbeat fills IP & resets first_seen_ts,
+  // AND immediate 2-step follow-up token claim is REJECTED (403) because <24h established (M4)!
+  db.raw
+    .prepare("UPDATE skimmers SET last_seen_ts = ?, band_ts_json = '{}' WHERE callsign = 'K7NULL'")
+    .run(nowSec - 5000);
+
+  const dormantClaim1 = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.88" },
+      body: JSON.stringify({ callsign: "K7NULL", grid: "EM18ig", bands: ["20m"], token: "hijack-dormant" }),
+    }),
+    env
+  );
+  assert.equal(dormantClaim1.status, 403, "1-step dormant token claim from new IP rejected (M4)");
+
+  const fillDormant = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.88" },
+      body: JSON.stringify({ callsign: "K7NULL", grid: "EM18ig", bands: ["20m"] }),
+    }),
+    env
+  );
+  assert.equal(fillDormant.status, 200);
   const nullRow = db.raw.prepare("SELECT first_seen_ts, last_ip_hash, token_hash FROM skimmers WHERE callsign = 'K7NULL'").get();
-  assert.ok(nullRow.first_seen_ts >= nowSec - 2, "filling NULL last_ip_hash must reset first_seen_ts (H1)");
+  assert.ok(nullRow.first_seen_ts >= nowSec - 2, "dormant IP fill must reset first_seen_ts (H1)");
   assert.equal(nullRow.token_hash, null);
+
+  // 2-step follow-up token claim from the new IP is ALSO rejected (403) because <24h on that IP!
+  const twoStepClaim = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.88" },
+      body: JSON.stringify({ callsign: "K7NULL", grid: "EM18ig", bands: ["30m"], token: "two-step-hijack" }),
+    }),
+    env
+  );
+  assert.equal(twoStepClaim.status, 403, "2-step dormant token claim must be rejected (<24h on IP) (M4)");
 
   // Attacker immediately trying to bridge on K7NULL is blocked by 1800s age floor!
   const rNullBridge = await processPotaSpot({
@@ -1918,20 +1957,6 @@ test("POTA bridge Grok review hardening: H1 NULL last_ip_hash, M3 400/422 half-o
     nowSec,
   });
   assert.equal(rNullBridge.action, "rejected_untrusted_skimmer");
-
-  // M4: Dormant unclaimed skimmer (>1h offline) from a new IP CANNOT be token-claimed (403)
-  db.raw
-    .prepare("UPDATE skimmers SET last_seen_ts = ?, band_ts_json = '{}' WHERE callsign = 'K7NULL'")
-    .run(nowSec - 5000);
-  const dormantClaim = await worker.fetch(
-    new Request("https://ohfd.org/api/v1/heartbeat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.88" },
-      body: JSON.stringify({ callsign: "K7NULL", grid: "EM18ig", bands: ["20m"], token: "hijack-dormant" }),
-    }),
-    env
-  );
-  assert.equal(dormantClaim.status, 403, "dormant unclaimed callsign cannot be token-claimed from a new IP (M4)");
 
   // L4: Spot with ONLY X-Forwarded-For (no CF-Connecting-IP) fails closed
   await registerSkimmer(env, "K7CFIP", "198.51.100.77");

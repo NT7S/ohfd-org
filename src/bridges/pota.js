@@ -117,7 +117,8 @@ export function getPotaConfig(env) {
   const forceTestPark =
     forceTestParkRaw === "1" || forceTestParkRaw === "TRUE" || forceTestParkRaw === "K-TEST";
 
-  const apiBase = String(env?.POTA_API_BASE || "https://api.pota.app").replace(/\/+$/, "");
+  const rawApiBase = String(env?.POTA_API_BASE || "https://api.pota.app").trim().replace(/\/+$/, "");
+  const apiBase = isSafePublicHttpsUrl(rawApiBase) ? rawApiBase : "https://api.pota.app";
   const sinkUrl = String(env?.POTA_BRIDGE_URL || "").trim();
 
   // Enforce 1800s anti-Sybil skimmer age floor on ALL outbound-POSTing modes (canary, sink, live) (M1)
@@ -297,10 +298,10 @@ export function buildPotaPayload({ activator, reference, freqKhz, potaMode, isQr
 }
 
 /**
- * Validate sink URL to allow ONLY public HTTPS hostnames (blocks pota.app, IPv4/IPv6 literals,
- * loopback, RFC1918, link-local, and local/internal domains) (M6).
+ * Shared public-HTTPS FQDN guard (blocks non-HTTPS, credentials, IPv4/IPv6 literals,
+ * loopback, RFC1918/link-local, and local/internal hostnames).
  */
-export function isSafeSinkUrl(urlStr) {
+export function isSafePublicHttpsUrl(urlStr) {
   if (!urlStr) return false;
   try {
     const u = new URL(urlStr);
@@ -308,21 +309,34 @@ export function isSafeSinkUrl(urlStr) {
     if (u.username || u.password) return false;
     const host = u.hostname.toLowerCase().replace(/\.+$/, "");
     if (!host || !host.includes(".")) return false;
-    // Reject all IPv6 literals ([::1], etc.) and bare IPv4 literals (127.0.0.1, 10.x, 169.254.x, etc.)
     if (host.startsWith("[") || host.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
       return false;
     }
     if (
-      host === "pota.app" ||
-      host.endsWith(".pota.app") ||
       host === "localhost" ||
       host.endsWith(".localhost") ||
       host.endsWith(".local") ||
       host.endsWith(".internal") ||
-      host.endsWith(".arpa")
+      host.endsWith(".arpa") ||
+      host === "localtest.me" ||
+      host.endsWith(".localtest.me")
     ) {
       return false;
     }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate sink URL to allow ONLY public HTTPS hostnames excluding pota.app (M6).
+ */
+export function isSafeSinkUrl(urlStr) {
+  if (!isSafePublicHttpsUrl(urlStr)) return false;
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase().replace(/\.+$/, "");
+    if (host === "pota.app" || host.endsWith(".pota.app")) return false;
     return true;
   } catch {
     return false;
