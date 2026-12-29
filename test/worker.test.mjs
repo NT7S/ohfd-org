@@ -883,3 +883,121 @@ test("/tx PWA manifest, service worker headers, and CSP directives", async () =>
   assert.match(csp, /manifest-src 'self'/);
   assert.match(csp, /'wasm-unsafe-eval'/);
 });
+
+test("OHF-002 pre-v1.0 schemas (S1/S2/S5/S6/S7) sanitize, store, format, and export cleanly", async () => {
+  const db = createMockD1();
+  const env = { DB: db, PRIMARY_HOST: "ohfd.org" };
+
+  // Schema 2 Weather with 0.5 C precision and 1052 hPa
+  const wxRes = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tx_call: "NT7S",
+        tx_ssid: 2,
+        tx_grid: "CN85kc",
+        tx_pwr_dbm: -10,
+        tier: "OHFD60",
+        schema_id: 2,
+        telemetry: { voltage_v: 4.8, temp_c: -12.5, pressure_hpa: 1052, humidity_pct: 68, alarm_flags: 5 },
+        rx_call: "K7RX",
+        rx_grid: "DN06",
+        freq_hz: 14087600,
+        snr_db: -21.3,
+      }),
+    }),
+    env
+  );
+  assert.equal(wxRes.status, 201);
+
+  // Schema 5 Self-Spot (POTA US-3186)
+  const s5Res = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tx_call: "NT7S/P",
+        tx_ssid: 0,
+        tx_grid: "CN85kc",
+        tx_pwr_dbm: 37,
+        tier: "OHFD30",
+        schema_id: 5,
+        telemetry: { freq_hz: 14062300, band: "20m", mode: "CW", activity: "US-3186", activity_ref: 3186 },
+        rx_call: "K7RX",
+        rx_grid: "DN06",
+        freq_hz: 14087600,
+        snr_db: -18.0,
+      }),
+    }),
+    env
+  );
+  assert.equal(s5Res.status, 201);
+
+  // Schema 6 HF Check-In + Schema 7.0 Page/ACK
+  const s6Res = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tx_call: "K7HIKE",
+        tx_ssid: 9,
+        tx_grid: "CN85kc",
+        tier: "OHFD30",
+        schema_id: 6,
+        telemetry: { voltage_v: 12.5, check_in_status: 2, check_in_status_label: "CAMPED" },
+        rx_call: "K7RX",
+        rx_grid: "DN06",
+        freq_hz: 14087600,
+        snr_db: -19.5,
+      }),
+    }),
+    env
+  );
+  assert.equal(s6Res.status, 201);
+
+  const s7Res = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tx_call: "K7ACK",
+        tx_ssid: 0,
+        tx_grid: "CN85kb",
+        tier: "OHFD30",
+        schema_id: 7,
+        telemetry: { sub_id: 0, kind: "page_ack", target_call: "NT7S", reason: 4, reason_label: "SPOT_OK" },
+        rx_call: "K7RX",
+        rx_grid: "DN06",
+        freq_hz: 14087600,
+        snr_db: -12.0,
+      }),
+    }),
+    env
+  );
+  assert.equal(s7Res.status, 201);
+
+  const spotsRes = await worker.fetch(new Request("https://ohfd.org/api/v1/spots?limit=10"), env);
+  const spotsJson = await spotsRes.json();
+  const wx = spotsJson.spots.find((s) => s.schema_id === 2);
+  assert.equal(wx.telemetry.temp_c, -12.5);
+  assert.equal(wx.telemetry.pressure_hpa, 1052);
+  const s5 = spotsJson.spots.find((s) => s.schema_id === 5);
+  assert.equal(s5.telemetry.freq_hz, 14062300);
+  assert.equal(s5.telemetry.mode, "CW");
+  assert.equal(s5.telemetry.activity, "US-3186");
+  const s6 = spotsJson.spots.find((s) => s.schema_id === 6);
+  assert.equal(s6.telemetry.check_in_status_label, "CAMPED");
+  const s7 = spotsJson.spots.find((s) => s.schema_id === 7);
+  assert.equal(s7.telemetry.target_call, "NT7S");
+  assert.equal(s7.telemetry.reason_label, "SPOT_OK");
+
+  const badgeS5 = await (await worker.fetch(new Request("https://ohfd.org/badge/NT7S%2FP.svg"), env)).text();
+  assert.match(badgeS5, /SPOT 14\.0623 MHz CW US-3186/);
+
+  const csv = await (await worker.fetch(new Request("https://ohfd.org/api/v1/spots.csv"), env)).text();
+  assert.match(csv, /spot_freq_hz,spot_mode,activity,check_in_status_label,target_call,reason_label/);
+  assert.match(csv, /14062300,CW,US-3186/);
+  assert.match(csv, /CAMPED/);
+  assert.match(csv, /NT7S,SPOT_OK/);
+});

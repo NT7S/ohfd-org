@@ -238,30 +238,82 @@ function sanitizeTelemetry(raw) {
     ["category", 0, 15],
     ["lat", -90, 90],
     ["lon", -180, 180],
+    ["gps_even_sec", 0, 58],
+    ["grid8_suffix", 0, 99],
+    ["freq_hz", 1800000, 450000000],
+    ["activity_ref", 0, 0x7ffff],
+    ["check_in_status", 0, 8],
+    ["lat_sub7", 0, 127],
+    ["lon_sub7", 0, 127],
+    ["sub_id", 0, 7],
+    ["reason", 0, 7],
+    ["severity", 0, 15],
+    ["needs_mask", 0, 15],
+    ["headcount_bucket", 0, 15],
+    ["battery_v", 0, 15],
+    ["net_freq_hz", 1800000, 450000000],
+    ["aux11", 0, 2047],
   ];
+  const intOnlyKeys = new Set([
+    "gps_even_sec",
+    "grid8_suffix",
+    "freq_hz",
+    "activity_ref",
+    "check_in_status",
+    "lat_sub7",
+    "lon_sub7",
+    "sub_id",
+    "reason",
+    "severity",
+    "needs_mask",
+    "headcount_bucket",
+    "net_freq_hz",
+    "aux11",
+  ]);
   for (const [key, min, max] of numFields) {
     if (raw[key] !== undefined && raw[key] !== null) {
       const n = Number(raw[key]);
       if (Number.isFinite(n) && n >= min && n <= max) {
-        out[key] = key === "lat" || key === "lon"
-          ? Math.round(n * 1e4) / 1e4
-          : Math.round(n * 100) / 100;
+        if (intOnlyKeys.has(key)) {
+          if (Number.isInteger(n) && (key !== "gps_even_sec" || n % 2 === 0)) {
+            out[key] = n;
+          }
+        } else {
+          out[key] = key === "lat" || key === "lon"
+            ? Math.round(n * 1e4) / 1e4
+            : Math.round(n * 100) / 100;
+        }
       }
     }
   }
-  if (typeof raw.tag === "string") {
-    const t = cleanText(raw.tag, 12);
-    if (t) out.tag = t;
-  }
-  if (typeof raw.text === "string") {
-    const t = cleanText(raw.text, 24);
-    if (t) out.text = t;
+  const strFields = [
+    ["tag", 12],
+    ["text", 24],
+    ["band", 8],
+    ["mode", 12],
+    ["activity", 20],
+    ["check_in_status_label", 16],
+    ["kind", 24],
+    ["target_call", 12],
+    ["reason_label", 20],
+    ["net_band", 8],
+    ["net_mode_label", 12],
+    ["call_suffix", 6],
+  ];
+  for (const [key, maxLen] of strFields) {
+    if (typeof raw[key] === "string") {
+      const t = cleanText(raw[key], maxLen);
+      if (t) out[key] = t;
+    }
   }
   if (typeof raw.bits38 === "string" && /^[0-9a-fA-F]{1,12}$/.test(raw.bits38.trim())) {
     out.bits38 = raw.bits38.trim().toLowerCase();
   }
   if (typeof raw.gps_live === "boolean") {
     out.gps_live = raw.gps_live;
+  }
+  if (typeof raw.gps_stale === "boolean") {
+    out.gps_stale = raw.gps_stale;
   }
   if (Array.isArray(raw.channels) && raw.channels.length === 4) {
     const ch = raw.channels.map((v) => Math.round(Number(v)));

@@ -50,6 +50,16 @@ function formatPower(dbm) {
 function formatTelemetryText(telem) {
   if (!telem) return "";
   const parts = [];
+  if (telem.activity || telem.mode) {
+    const fMhz = typeof telem.freq_hz === "number" ? `${(telem.freq_hz / 1e6).toFixed(4)} MHz` : "";
+    parts.push(["SPOT", fMhz, telem.mode || "", telem.activity || ""].filter(Boolean).join(" "));
+  }
+  if (telem.check_in_status_label && telem.check_in_status_label !== "NONE") {
+    parts.push(`CHK ${telem.check_in_status_label}`);
+  }
+  if (telem.target_call) {
+    parts.push(`PAGE ${telem.target_call}${telem.reason_label ? ` ${telem.reason_label}` : ""}`);
+  }
   if (telem.voltage_v !== undefined) parts.push(`${telem.voltage_v} V`);
   if (telem.temp_c !== undefined) parts.push(`${telem.temp_c} °C`);
   if (telem.pressure_hpa !== undefined) parts.push(`${telem.pressure_hpa} hPa`);

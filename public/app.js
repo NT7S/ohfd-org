@@ -425,6 +425,20 @@ function renderDirectory() {
 function renderTelemetryChips(telem) {
   if (!telem) return [];
   const chips = [];
+  if (telem.activity || telem.mode) {
+    const fMhz = typeof telem.freq_hz === "number" ? `${(telem.freq_hz / 1e6).toFixed(4)} MHz` : "";
+    chips.push(`📍 ${[fMhz, telem.mode || "", telem.activity || ""].filter(Boolean).join(" ")}`);
+  }
+  if (telem.check_in_status_label && telem.check_in_status_label !== "NONE") {
+    chips.push(`🧭 ${telem.check_in_status_label}`);
+  }
+  if (telem.target_call) {
+    chips.push(`📣 PAGE ${telem.target_call}${telem.reason_label ? ` ${telem.reason_label}` : ""}`);
+  }
+  if (typeof telem.severity === "number") {
+    chips.push(`🚨 EMCOMM sev=${telem.severity}`);
+  }
+  if (telem.call_suffix) chips.push(`EXT ${telem.call_suffix}`);
   if (telem.voltage_v !== undefined) chips.push(`⚡ ${telem.voltage_v} V`);
   if (telem.temp_c !== undefined) chips.push(`🌡 ${telem.temp_c} °C`);
   if (telem.pressure_hpa !== undefined) chips.push(`⏱ ${telem.pressure_hpa} hPa`);

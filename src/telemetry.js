@@ -10,9 +10,9 @@ export const SCHEMA_NAMES = {
   2: "Weather / Solar Site",
   3: "APRS T# Telemetry",
   4: "Short Text / POTA",
-  5: "Extended Callsign",
-  6: "Precision Position",
-  7: "Raw 38-bit Experimental",
+  5: "Self-Spot & Rendezvous",
+  6: "Precision Pos / Check-In",
+  7: "Control Plane (Page/ACK/EmComm)",
 };
 
 export const CAPS_BITS = [
@@ -132,6 +132,7 @@ export function flattenSpot(spot) {
     speed_kt: typeof t.speed_kt === "number" ? t.speed_kt : null,
     course_deg: typeof t.course_deg === "number" ? t.course_deg : null,
     gps_live: typeof t.gps_live === "boolean" ? t.gps_live : null,
+    gps_even_sec: typeof t.gps_even_sec === "number" ? t.gps_even_sec : null,
     alarm_flags: alarmFlags,
     alarms: alarmFlags !== null ? decodeAlarmFlags(alarmFlags) : [],
     caps,
@@ -139,6 +140,18 @@ export function flattenSpot(spot) {
     tag: typeof t.tag === "string" ? t.tag : null,
     text: typeof t.text === "string" ? t.text : null,
     category: typeof t.category === "number" ? t.category : null,
+    spot_freq_hz: typeof t.freq_hz === "number" ? t.freq_hz : null,
+    spot_band: typeof t.band === "string" ? t.band : null,
+    spot_mode: typeof t.mode === "string" ? t.mode : null,
+    activity: typeof t.activity === "string" ? t.activity : null,
+    check_in_status: typeof t.check_in_status === "number" ? t.check_in_status : null,
+    check_in_status_label: typeof t.check_in_status_label === "string" ? t.check_in_status_label : null,
+    sub_id: typeof t.sub_id === "number" ? t.sub_id : null,
+    target_call: typeof t.target_call === "string" ? t.target_call : null,
+    reason_label: typeof t.reason_label === "string" ? t.reason_label : null,
+    severity: typeof t.severity === "number" ? t.severity : null,
+    needs_mask: typeof t.needs_mask === "number" ? t.needs_mask : null,
+    call_suffix: typeof t.call_suffix === "string" ? t.call_suffix : null,
     ch0: ch ? ch[0] : null,
     ch1: ch ? ch[1] : null,
     ch2: ch ? ch[2] : null,
@@ -155,6 +168,24 @@ export function formatTelemetrySummary(spot) {
   const t = spot?.telemetry && typeof spot.telemetry === "object" ? spot.telemetry : null;
   if (!t) return "";
   const parts = [];
+  if (typeof t.activity === "string" || typeof t.mode === "string") {
+    const fMhz = typeof t.freq_hz === "number" ? `${(t.freq_hz / 1e6).toFixed(4)} MHz` : "";
+    const spotStr = ["SPOT", fMhz, t.mode || "", t.activity || ""].filter(Boolean).join(" ");
+    if (spotStr) parts.push(spotStr);
+  }
+  if (typeof t.check_in_status_label === "string" && t.check_in_status_label && t.check_in_status_label !== "NONE") {
+    parts.push(`CHK ${t.check_in_status_label}`);
+  }
+  if (typeof t.target_call === "string" && t.target_call) {
+    parts.push(`PAGE ${t.target_call}${t.reason_label ? ` ${t.reason_label}` : ""}`);
+  }
+  if (typeof t.severity === "number") {
+    const needs = typeof t.needs_mask === "number" ? ` needs=0x${t.needs_mask.toString(16).toUpperCase()}` : "";
+    parts.push(`EMCOMM sev=${t.severity}${needs}`);
+  }
+  if (typeof t.call_suffix === "string" && t.call_suffix) {
+    parts.push(`EXT ${t.call_suffix}`);
+  }
   if (typeof t.temp_c === "number") parts.push(`${t.temp_c}°C`);
   if (typeof t.pressure_hpa === "number") parts.push(`${t.pressure_hpa} hPa`);
   if (typeof t.humidity_pct === "number") parts.push(`${t.humidity_pct}%`);
@@ -211,6 +242,12 @@ export const CSV_COLUMNS = [
   "ch2",
   "ch3",
   "digital_bits",
+  "spot_freq_hz",
+  "spot_mode",
+  "activity",
+  "check_in_status_label",
+  "target_call",
+  "reason_label",
 ];
 
 function escapeCsvCell(val) {
