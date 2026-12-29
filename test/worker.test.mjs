@@ -1001,3 +1001,48 @@ test("OHF-002 pre-v1.0 schemas (S1/S2/S5/S6/S7) sanitize, store, format, and exp
   assert.match(csv, /CAMPED/);
   assert.match(csv, /NT7S,SPOT_OK/);
 });
+
+test("Issue #175: /api/v1/skimmers spots_24h reflects exact rolling 24h D1 count (never latched MAX)", async () => {
+  const db = createMockD1();
+  const env = createEnv(db);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Heartbeat advertises a stale/high self-reported count (64), which previously latched via MAX()
+  const hb = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+      body: JSON.stringify({
+        callsign: "AA0NT",
+        grid: "EM18ig",
+        bands: ["40m", "30m", "20m"],
+        software: "ohfd-decode 0.7.0-beta.4",
+        spots_24h: 64,
+      }),
+    }),
+    env
+  );
+  assert.equal(hb.status, 200);
+
+  // Insert 2 aged-out spots (>24h ago) and 3 in-window spots directly in D1
+  const ins = db.raw.prepare(
+    "INSERT INTO spots (dedupe_key, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw) " +
+      "VALUES (?, ?, 'NT7S', 0, 'CN85kb', 30, 'OHFD60', 0, NULL, 'AA0NT', 'EM18ig', '40m', 7046600, -18.0, 2263.2, 2.26)"
+  );
+  ins.run("k-old-1", nowSec - 90000);
+  ins.run("k-old-2", nowSec - 86500);
+  ins.run("k-new-1", nowSec - 3600);
+  ins.run("k-new-2", nowSec - 1200);
+  ins.run("k-new-3", nowSec - 60);
+
+  const skRes = await (await worker.fetch(new Request("https://ohfd.org/api/v1/skimmers"), env)).json();
+  const row = skRes.skimmers.find((s) => s.callsign === "AA0NT");
+  assert.ok(row, "AA0NT must be listed");
+  assert.equal(row.spots_24h, 3, "directory spots_24h must match exact rolling 24h D1 count, not latched 64");
+
+  const spRes = await (
+    await worker.fetch(new Request("https://ohfd.org/api/v1/spots?rx_call=AA0NT&since_sec=86400&limit=500"), env)
+  ).json();
+  assert.equal(spRes.spots.length, 3);
+  assert.equal(row.spots_24h, spRes.spots.length);
+});

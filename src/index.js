@@ -197,11 +197,11 @@ async function handleGetSkimmers(url, env, nowSec) {
     .bind(cutoff)
     .all();
 
-  // Compute live 24h spot counts from spots table to complement self-reported counts
+  // Authoritative rolling 24h spot counts from D1 `spots` (exact [nowSec - 86400, nowSec] window)
   const spotCounts = await env.DB.prepare(
-    "SELECT rx_call, COUNT(*) AS cnt FROM spots WHERE ts >= ? GROUP BY rx_call"
+    "SELECT rx_call, COUNT(*) AS cnt FROM spots WHERE ts >= ? AND ts <= ? GROUP BY rx_call"
   )
-    .bind(nowSec - 86400)
+    .bind(nowSec - 86400, nowSec)
     .all();
   const dbSpotCountMap = new Map();
   for (const r of spotCounts.results || []) {
@@ -234,7 +234,7 @@ async function handleGetSkimmers(url, env, nowSec) {
       bands = sortBandsCanonical(safeJsonArray(r.bands_json));
       dials = safeJsonArray(r.dials_json);
     }
-    const spots24h = Math.max(Number(r.spots_24h) || 0, dbSpotCountMap.get(r.callsign) || 0);
+    const spots24h = dbSpotCountMap.get(r.callsign) || 0;
     mergedMap.set(r.callsign, {
       callsign: r.callsign,
       grid: r.grid,
@@ -465,7 +465,7 @@ async function handlePostHeartbeat(request, env, nowSec) {
       "grid = excluded.grid, lat = excluded.lat, lon = excluded.lon, region = excluded.region, " +
       "bands_json = excluded.bands_json, dials_json = excluded.dials_json, band_ts_json = excluded.band_ts_json, " +
       "software = excluded.software, rig = excluded.rig, antenna = excluded.antenna, web_url = excluded.web_url, " +
-      "spots_24h = MAX(skimmers.spots_24h, excluded.spots_24h), token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
+      "spots_24h = excluded.spots_24h, token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
       "last_seen_ts = excluded.last_seen_ts"
   )
     .bind(
