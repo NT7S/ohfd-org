@@ -10,6 +10,7 @@
  *   GET  /api/v1/spots.csv           — Flattened CSV telemetry export (Grafana / Pandas / Excel)
  *   GET  /api/v1/station/:call/latest — Flat latest telemetry + station stats (Home Assistant / Grafana)
  *   POST /api/v1/spot                — Opt-in decoded OHFD spot ingestion with server-side dedupe & km/mW
+ *   GET  /api/v1/bridge/stats        — Public POTA/SOTA spotter bridge audit metrics & circuit-breaker state
  *   GET  /badge/:call.svg            — Live embeddable SVG telemetry status badge (QRZ / README / blog)
  *   GET  /feed/:call.xml             — Atom 1.0 telemetry & spot feed (RSS / Home Assistant / ntfy)
  *   GET  /dl/ohfd-decode-linux-<arch>.tar.gz — 302 redirect to latest release tarball (arm64 / x86_64)
@@ -39,6 +40,7 @@ import {
   validateHeartbeat,
   validateSpot,
 } from "./validate.js";
+import { dispatchSpotBridges, getAllBridgeStats } from "./bridges/dispatch.js";
 
 const MAX_HEARTBEAT_BYTES = 2048;
 const MAX_SPOT_BYTES = 4096;
@@ -109,12 +111,16 @@ async function checkRateLimit(db, key, limit, windowSec, nowSec) {
   return { allowed: true, count: existing.count + 1 };
 }
 
-function getClientIpHash(request) {
+async function getClientIpInfo(request) {
   const ip =
     request.headers.get("CF-Connecting-IP") ||
     request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
-    "unknown";
-  return sha256Hex(`ohfd-ip-v1:${ip}`);
+    "";
+  if (!ip) {
+    return { rateKeyHash: await sha256Hex("ohfd-ip-v1:unknown"), verifiedHash: null };
+  }
+  const h = await sha256Hex(`ohfd-ip-v1:${ip}`);
+  return { rateKeyHash: h, verifiedHash: h };
 }
 
 function computeSkimmerStatus(lastSeenTs, nowSec) {
@@ -358,10 +364,10 @@ async function handlePostHeartbeat(request, env, nowSec) {
   if (!v.ok) return jsonResponse({ ok: false, error: v.error }, 400);
   const hb = v.value;
 
-  const ipHash = await getClientIpHash(request);
+  const ipInfo = await getClientIpInfo(request);
   const ipRl = await checkRateLimit(
     env.DB,
-    `hb_ip:${ipHash.slice(0, 24)}`,
+    `hb_ip:${ipInfo.rateKeyHash.slice(0, 24)}`,
     IP_MAX_HEARTBEATS_PER_MIN,
     IP_WINDOW_SEC,
     nowSec
@@ -371,13 +377,14 @@ async function handlePostHeartbeat(request, env, nowSec) {
   }
 
   const existing = await env.DB.prepare(
-    "SELECT token_hash, last_seen_ts, bands_json, dials_json, band_ts_json FROM skimmers WHERE callsign = ?"
+    "SELECT token_hash, first_seen_ts, last_seen_ts, last_ip_hash, bands_json, dials_json, band_ts_json FROM skimmers WHERE callsign = ?"
   )
     .bind(hb.callsign)
     .first();
 
   // Optional soft station-ownership token verification (constant-time SHA-256 compare)
   let tokenHashToStore = existing?.token_hash || null;
+  let tokenVerified = false;
   if (existing?.token_hash) {
     if (!hb.token) {
       return jsonResponse(
@@ -389,8 +396,25 @@ async function handlePostHeartbeat(request, env, nowSec) {
     if (!timingSafeHexEqual(existing.token_hash, providedHash)) {
       return jsonResponse({ ok: false, error: "Invalid station token" }, 403);
     }
-  } else if (hb.token) {
-    tokenHashToStore = await sha256Hex(hb.token);
+    tokenVerified = true;
+  } else {
+    // Prevent unclaimed-skimmer hijacking while actively online from another IP
+    const ipChanged =
+      Boolean(existing?.last_ip_hash) &&
+      Boolean(ipInfo.verifiedHash) &&
+      existing.last_ip_hash !== ipInfo.verifiedHash;
+    if (ipChanged && nowSec - Number(existing.last_seen_ts || 0) <= STALE_WINDOW_SEC) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Active skimmer callsign is currently online from another IP; set a station token to move hosts",
+        },
+        403
+      );
+    }
+    if (hb.token) {
+      tokenHashToStore = await sha256Hex(hb.token);
+    }
   }
 
   // Merge active per-band heartbeats so multi-process skimmers (e.g. separate ohfd-decode
@@ -400,8 +424,12 @@ async function handlePostHeartbeat(request, env, nowSec) {
     ? parseBandTsMap(existing.band_ts_json, existing.bands_json, existing.last_seen_ts)
     : {};
 
+  // Allow token-authenticated skimmers whose IP changed (e.g. DHCP/CGNAT) to update last_ip_hash immediately
+  const verifiedIpChanged =
+    tokenVerified && Boolean(ipInfo.verifiedHash) && existing?.last_ip_hash !== ipInfo.verifiedHash;
+
   // Per-band write cooldown: only throttle when EVERY reported band was already written recently.
-  if (existing && hb.bands.length > 0) {
+  if (existing && hb.bands.length > 0 && !verifiedIpChanged) {
     let minAge = Infinity;
     let allRecent = true;
     for (const b of hb.bands) {
@@ -457,16 +485,29 @@ async function handlePostHeartbeat(request, env, nowSec) {
   ].sort((a, b) => a - b);
   const finalDials = mergedDials.length > 0 ? mergedDials : hb.dials_hz;
 
+  // Reset first_seen_ts if an unclaimed skimmer reappears from a brand-new IP after going offline
+  // so it cannot inherit historical trust age from a prior station.
+  const unclaimedDormantIpChange =
+    Boolean(existing) &&
+    !existing.token_hash &&
+    Boolean(existing.last_ip_hash) &&
+    Boolean(ipInfo.verifiedHash) &&
+    existing.last_ip_hash !== ipInfo.verifiedHash;
+  const firstSeenToStore = unclaimedDormantIpChange
+    ? nowSec
+    : Number(existing?.first_seen_ts || nowSec);
+
   const region = classifyRegion(hb.lat, hb.lon);
   await env.DB.prepare(
-    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, token_hash, first_seen_ts, last_seen_ts) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, token_hash, last_ip_hash, first_seen_ts, last_seen_ts) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
       "ON CONFLICT(callsign) DO UPDATE SET " +
       "grid = excluded.grid, lat = excluded.lat, lon = excluded.lon, region = excluded.region, " +
       "bands_json = excluded.bands_json, dials_json = excluded.dials_json, band_ts_json = excluded.band_ts_json, " +
       "software = excluded.software, rig = excluded.rig, antenna = excluded.antenna, web_url = excluded.web_url, " +
       "spots_24h = excluded.spots_24h, token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
-      "last_seen_ts = excluded.last_seen_ts"
+      "last_ip_hash = COALESCE(excluded.last_ip_hash, skimmers.last_ip_hash), " +
+      "first_seen_ts = excluded.first_seen_ts, last_seen_ts = excluded.last_seen_ts"
   )
     .bind(
       hb.callsign,
@@ -483,7 +524,8 @@ async function handlePostHeartbeat(request, env, nowSec) {
       hb.web_url,
       hb.spots_24h,
       tokenHashToStore,
-      nowSec,
+      ipInfo.verifiedHash,
+      firstSeenToStore,
       nowSec
     )
     .run();
@@ -956,7 +998,7 @@ async function handleGetStationFeed(rawCall, env, primaryHost, nowSec) {
 /**
  * POST /api/v1/spot
  */
-async function handlePostSpot(request, env, nowSec) {
+async function handlePostSpot(request, env, ctx, nowSec) {
   const parsed = await readJsonBody(request, MAX_SPOT_BYTES);
   if (!parsed.ok) return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
 
@@ -964,10 +1006,10 @@ async function handlePostSpot(request, env, nowSec) {
   if (!v.ok) return jsonResponse({ ok: false, error: v.error }, 400);
   const sp = v.value;
 
-  const ipHash = await getClientIpHash(request);
+  const ipInfo = await getClientIpInfo(request);
   const ipRl = await checkRateLimit(
     env.DB,
-    `sp_ip:${ipHash.slice(0, 24)}`,
+    `sp_ip:${ipInfo.rateKeyHash.slice(0, 24)}`,
     IP_MAX_SPOTS_PER_MIN,
     IP_WINDOW_SEC,
     nowSec
@@ -1024,6 +1066,20 @@ async function handlePostSpot(request, env, nowSec) {
       snr_db: sp.snr_db,
       distance_km: distKm,
     });
+    if (sp.schema_id === 5) {
+      const bridgePromise = dispatchSpotBridges({
+        spot: sp,
+        ipHash: ipInfo.verifiedHash,
+        env,
+        nowSec,
+        logEvent,
+      });
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(bridgePromise);
+      } else {
+        await bridgePromise;
+      }
+    }
   }
 
   return jsonResponse(
@@ -1035,6 +1091,22 @@ async function handlePostSpot(request, env, nowSec) {
       km_per_mw: kmPerMw,
     },
     deduped ? 200 : 201
+  );
+}
+
+/**
+ * GET /api/v1/bridge/stats
+ */
+async function handleGetBridgeStats(env, nowSec) {
+  const bridges = await getAllBridgeStats(env, nowSec);
+  return jsonResponse(
+    {
+      ok: true,
+      generated_at_utc: new Date(nowSec * 1000).toISOString(),
+      bridges,
+    },
+    200,
+    { "Cache-Control": "public, max-age=15" }
   );
 }
 
@@ -1343,7 +1415,13 @@ export default {
       }
 
       if (url.pathname === "/api/v1/spot" && request.method === "POST") {
-        return await handlePostSpot(request, env, nowSec);
+        return await handlePostSpot(request, env, ctx, nowSec);
+      }
+
+      if (url.pathname === "/api/v1/bridge/stats" && request.method === "GET") {
+        // Normalize cache key to strip query-string cache-busting attempts
+        const canonicalReq = new Request(`${url.origin}${url.pathname}`, { method: "GET" });
+        return await withEdgeCache(canonicalReq, ctx, 15, () => handleGetBridgeStats(env, nowSec));
       }
 
       const badgeMatch = url.pathname.match(/^\/(?:api\/v1\/)?badge\/([^/]+)\.svg$/);
@@ -1422,11 +1500,23 @@ export default {
     const r1 = await env.DB.prepare("DELETE FROM spots WHERE ts < ?").bind(spotCutoff).run();
     const r2 = await env.DB.prepare("DELETE FROM skimmers WHERE last_seen_ts < ?").bind(skimmerCutoff).run();
     const r3 = await env.DB.prepare("DELETE FROM rate_limits WHERE window_ts < ?").bind(rlCutoff).run();
+    const r4 = await env.DB.prepare("DELETE FROM spot_bridge_log WHERE ts < ?").bind(spotCutoff).run();
+    const r5 = await env.DB
+      .prepare("DELETE FROM spot_bridge_claims WHERE last_ts < ?")
+      .bind(nowSec - 7 * 86400)
+      .run();
+    const r6 = await env.DB
+      .prepare("DELETE FROM pota_park_cache WHERE fetched_ts < ?")
+      .bind(nowSec - 7 * 86400)
+      .run();
 
     logEvent("info", "cron_prune_complete", {
       spots_deleted: r1.meta?.changes ?? 0,
       skimmers_deleted: r2.meta?.changes ?? 0,
       rate_limits_deleted: r3.meta?.changes ?? 0,
+      bridge_log_deleted: r4.meta?.changes ?? 0,
+      bridge_claims_deleted: r5.meta?.changes ?? 0,
+      park_cache_deleted: r6.meta?.changes ?? 0,
     });
   },
 };
