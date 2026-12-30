@@ -29,6 +29,11 @@ import {
   normalizeActivatorCall,
   processPotaSpot,
 } from "../src/bridges/pota.js";
+import {
+  ACK_REASON_SPOT_OK,
+  ACK_REASON_SPOT_REJECTED,
+  normalizeAckTargetCall,
+} from "../src/bridges/ack_queue.js";
 import worker, { normalizeClientIp } from "../src/index.js";
 import {
   dbToLinearGain,
@@ -58,6 +63,8 @@ function createMockD1() {
   db.exec(migration3Sql);
   const migration4Sql = readFileSync(new URL("../migrations/0004_skimmer_dual_stack.sql", import.meta.url), "utf8");
   db.exec(migration4Sql);
+  const migration5Sql = readFileSync(new URL("../migrations/0005_spot_ack_queue.sql", import.meta.url), "utf8");
+  db.exec(migration5Sql);
 
   function wrapStmt(sql, params = []) {
     return {
@@ -1383,7 +1390,10 @@ test("POTA bridge chaos: invalid/inactive park cache, canary K-TEST, QSY/QRT, ra
   await registerSkimmer(baseEnv, "AA0NT", "198.51.100.50");
   const skRow = db.raw.prepare("SELECT last_ip_hash FROM skimmers WHERE callsign = 'AA0NT'").get();
   const ipHash = skRow.last_ip_hash;
-  const t0 = Math.floor(Date.now() / 1000);
+  const rawNow = Math.floor(Date.now() / 1000);
+  // Keep test timestamps inside a single fixed hourly rate-limit bucket (avoid :58/:59 boundary flake)
+  const t0 = rawNow - (rawNow % 3600) + 600;
+  db.raw.prepare("UPDATE skimmers SET first_seen_ts = ?, last_seen_ts = ? WHERE callsign = 'AA0NT'").run(t0, t0);
 
   // 1. Canary rejects non-allowlisted activator AND baseCall suffix wildcard NT7S/M (M2)
   const rCanary = await processPotaSpot({
@@ -2423,4 +2433,565 @@ test("PWA offline service worker precaches RX decoder assets and Worker serves p
 
   const workletResp = await worker.fetch(new Request("https://ohfd.org/tx/ohfd-mic-worklet.js"), env);
   assert.equal(workletResp.headers.get("Content-Type"), "application/javascript; charset=utf-8");
+});
+
+test("Closed-loop Spot-ACK queue: auth, hearing priority, atomic lease, failure handoff, stats & pruning", async () => {
+  assert.equal(normalizeAckTargetCall("NT7S/P"), "NT7S");
+  assert.equal(normalizeAckTargetCall("ve7/nt7s/p"), "NT7S");
+  assert.equal(normalizeAckTargetCall("K7TEST-7"), "K7TEST");
+  assert.equal(normalizeAckTargetCall("TOOLONG7"), null);
+  assert.equal(normalizeAckTargetCall("NODIGIT"), null);
+
+  const db = createMockD1();
+  const env = {
+    ...createEnv(db),
+    POTA_BRIDGE_MODE: "live",
+    POTA_MIN_SKIMMER_AGE_SEC: "0",
+    POTA_FORCE_TEST_PARK: "0",
+  };
+
+  const tokA = "gw-token-alpha-secret-0001";
+  const tokB = "gw-token-bravo-secret-0002";
+
+  // Register two claimed TX gateways (NT7S and K7GW) plus one unclaimed skimmer (W7NOA)
+  for (const [call, tok, ip] of [
+    ["NT7S", tokA, "198.51.100.10"],
+    ["K7GW", tokB, "198.51.100.20"],
+    ["W7NOA", null, "198.51.100.30"],
+  ]) {
+    const hbBody = { callsign: call, grid: "CN85kc", bands: ["20m", "40m"], software: "ohf-modemd 0.7.1" };
+    if (tok) hbBody.token = tok;
+    const r = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+        body: JSON.stringify(hbBody),
+      }),
+      env
+    );
+    assert.equal(r.status, 200);
+  }
+
+  // Mock POTA upstream: US-3186 active + POST /spot -> 200; US-99999 -> 404
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith("/park/US-3186")) {
+      return new Response(
+        JSON.stringify({ reference: "US-3186", name: "Test Park", active: 1, grid6: "CN85kc", latitude: 45.1, longitude: -123.2 }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u.endsWith("/park/US-65000")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (u.endsWith("/spot") && init?.method === "POST") {
+      return new Response(JSON.stringify({ spotId: 77701 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  try {
+    const nowIso = new Date().toISOString();
+
+    // 1) dry_run mode MUST NOT enqueue any ACK
+    const dryEnv = { ...env, POTA_BRIDGE_MODE: "dry_run" };
+    const drySpot = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/spot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.10" },
+        body: JSON.stringify({
+          tx_call: "W7DRY/P",
+          tx_ssid: 0,
+          tx_grid: "CN85kc",
+          tier: "OHFD30",
+          schema_id: 5,
+          telemetry: { freq_hz: 14062300, band: "20m", mode: "CW", activity: "US-3186" },
+          rx_call: "NT7S",
+          rx_grid: "CN85kc",
+          freq_hz: 14087600,
+          snr_db: -14.0,
+          ts_utc: nowIso,
+          token: tokA,
+        }),
+      }),
+      dryEnv
+    );
+    assert.equal(drySpot.status, 201);
+    assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue").get().c, 0);
+
+    // 2) Live bridged_ok -> enqueues SPOT_OK (reason=4), target_call normalized to "W1AW"
+    const okSpot = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/spot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.10" },
+        body: JSON.stringify({
+          tx_call: "W1AW/P",
+          tx_ssid: 0,
+          tx_grid: "CN85kc",
+          tier: "OHFD30",
+          schema_id: 5,
+          telemetry: { freq_hz: 14062300, band: "20m", mode: "CW", activity: "US-3186" },
+          rx_call: "NT7S",
+          rx_grid: "CN85kc",
+          freq_hz: 14087600,
+          snr_db: -12.0,
+          ts_utc: nowIso,
+          token: tokA,
+        }),
+      }),
+      env
+    );
+    assert.equal(okSpot.status, 201);
+
+    // 3) Live invalid park -> enqueues SPOT_REJECTED (reason=5) for K7BAD
+    const badParkSpot = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/spot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.10" },
+        body: JSON.stringify({
+          tx_call: "K7BAD/P",
+          tx_ssid: 0,
+          tx_grid: "CN85kc",
+          tier: "OHFD30",
+          schema_id: 5,
+          telemetry: { freq_hz: 14062300, band: "20m", mode: "CW", activity: "US-65000" },
+          rx_call: "NT7S",
+          rx_grid: "CN85kc",
+          freq_hz: 14087600,
+          snr_db: -15.0,
+          ts_utc: nowIso,
+          token: tokA,
+        }),
+      }),
+      env
+    );
+    assert.equal(badParkSpot.status, 201);
+
+    const rows = db.raw.prepare("SELECT * FROM spot_ack_queue ORDER BY id ASC").all();
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].target_call, "W1AW");
+    assert.equal(rows[0].reason, ACK_REASON_SPOT_OK);
+    assert.equal(rows[1].target_call, "K7BAD");
+    assert.equal(rows[1].reason, ACK_REASON_SPOT_REJECTED);
+
+    // 4) Auth enforcement on /api/v1/ack/claim
+    const unauth = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/ack/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ callsign: "W7NOA", token: "fake-token-12345678", band: "20m" }),
+      }),
+      env
+    );
+    assert.equal(unauth.status, 403);
+
+    const badTok = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/ack/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ callsign: "NT7S", token: "wrong-token-12345678", band: "20m" }),
+      }),
+      env
+    );
+    assert.equal(badTok.status, 403);
+
+    // 5) Hearing-skimmer priority: within 10 s, K7GW (not rx_call_best) gets ack: null on 20m
+    const earlyB = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(earlyB.ok, true);
+    assert.equal(earlyB.ack, null);
+
+    // 6) NT7S (rx_call_best) on wrong band (40m) gets ack: null; clear rate-limit bucket & claim on 20m -> wins row 0!
+    const wrongBand = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "40m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(wrongBand.ack, null);
+
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const claimA = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(claimA.ok, true);
+    assert.equal(claimA.ack.target_call, "W1AW");
+    assert.equal(claimA.ack.reason, 4);
+    assert.equal(claimA.ack.reason_label, "SPOT_OK");
+
+    // 7) Active-lease cap: NT7S cannot claim row 1 while still holding row 0
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const secondA = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(secondA.ack, null);
+    assert.equal(secondA.throttled, "active_lease_exists");
+
+    // 8) Wrong gateway cannot complete NT7S's lease (409)
+    const stealComplete = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/ack/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ callsign: "K7GW", token: tokB, ack_id: claimA.ack.id, outcome: "sent" }),
+      }),
+      env
+    );
+    assert.equal(stealComplete.status, 409);
+
+    // 9) Failure handoff: NT7S reports outcome="failed" -> returns to pending with last_failed_by="NT7S"
+    const failA = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: claimA.ack.id, outcome: "failed", detail: "tx_hold" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(failA.ok, true);
+    assert.equal(failA.status, "pending");
+
+    // Age created_ts by 15s so K7GW is eligible; concurrent claims from NT7S and K7GW:
+    // NT7S skips row 0 (last_failed_by="NT7S") and takes row 1, while K7GW rescues row 0!
+    db.raw.prepare("UPDATE spot_ack_queue SET created_ts = created_ts - 15").run();
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const [rescueB, nextA] = await Promise.all([
+      worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, band: "20m" }),
+        }),
+        env
+      ).then((r) => r.json()),
+      worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      ).then((r) => r.json()),
+    ]);
+    assert.equal(rescueB.ack.id, rows[0].id);
+    assert.equal(rescueB.ack.target_call, "W1AW");
+    assert.equal(nextA.ack.id, rows[1].id);
+    assert.equal(nextA.ack.target_call, "K7BAD");
+    assert.equal(nextA.ack.reason, 5);
+
+    // 10) Both complete as "sent" -> stats reflect sent_24h=2, zero secrets leaked
+    const sentB = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, ack_id: rescueB.ack.id, outcome: "sent" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(sentB.status, "sent");
+
+    const sentA = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: nextA.ack.id, outcome: "sent" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(sentA.status, "sent");
+
+    const statsText = await (
+      await worker.fetch(new Request("https://ohfd.org/api/v1/bridge/stats"), env)
+    ).text();
+    assert.ok(!statsText.includes(tokA) && !statsText.includes(tokB), "stats must never leak gateway tokens");
+    const stats = JSON.parse(statsText);
+    assert.equal(stats.bridges.ack_queue.sent_24h, 2);
+    assert.equal(stats.bridges.ack_queue.pending, 0);
+
+    // 11) Cron pruning removes rows older than 7 days
+    db.raw.prepare("UPDATE spot_ack_queue SET created_ts = created_ts - 8 * 86400 WHERE id = ?").run(rows[0].id);
+    await worker.scheduled({}, env);
+    assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue").get().c, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap & OK priority, H3 Sybil/band checks, M1 IP cap & M3 attempt limit", async () => {
+  const db = createMockD1();
+  const env = {
+    ...createEnv(db),
+    POTA_BRIDGE_MODE: "live",
+    POTA_MIN_SKIMMER_AGE_SEC: "0",
+    POTA_FORCE_TEST_PARK: "0",
+    ACK_MIN_GATEWAY_AGE_SEC: "1800",
+    ACK_MAX_ENQ_REJECT_GLOBAL_PER_HOUR: "2",
+  };
+  const tokA = "gw-hard-alpha-token-0001";
+  const tokB = "gw-hard-bravo-token-0002";
+  const tokSybil = "gw-hard-sybil-token-0003";
+
+  for (const [call, tok, bands, ip] of [
+    ["NT7S", tokA, ["20m"], "198.51.100.11"],
+    ["K7GW", tokB, ["20m"], "198.51.100.12"],
+    ["W7SYBL", tokSybil, ["20m", "40m"], "198.51.100.13"],
+  ]) {
+    const r = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+        body: JSON.stringify({ callsign: call, grid: "CN85kc", bands, software: "ohf-modemd 0.7.1", token: tok }),
+      }),
+      env
+    );
+    assert.equal(r.status, 200);
+  }
+  // Age NT7S and K7GW past 1800s floor; leave W7SYBL brand-new
+  db.raw.prepare("UPDATE skimmers SET first_seen_ts = first_seen_ts - 3600 WHERE callsign IN ('NT7S', 'K7GW')").run();
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith("/park/US-3186")) {
+      return new Response(
+        JSON.stringify({ reference: "US-3186", name: "Test Park", active: 1, grid6: "CN85kc", latitude: 45.1, longitude: -123.2 }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u.endsWith("/park/US-65000")) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if ((u.endsWith("/spot") || u.endsWith("/sink")) && init?.method === "POST") {
+      return new Response(JSON.stringify({ spotId: 88801 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  try {
+    const nowIso = new Date().toISOString();
+    const postSpot = (call, ref, useEnv) =>
+      worker.fetch(
+        new Request("https://ohfd.org/api/v1/spot", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({
+            tx_call: call,
+            tx_ssid: 0,
+            tx_grid: "CN85kc",
+            tier: "OHFD30",
+            schema_id: 5,
+            telemetry: { freq_hz: 14062300, band: "20m", mode: "CW", activity: ref },
+            rx_call: "NT7S",
+            rx_grid: "CN85kc",
+            freq_hz: 14087600,
+            snr_db: -14.0,
+            ts_utc: nowIso,
+            token: tokA,
+          }),
+        }),
+        useEnv
+      );
+
+    // H1a: dry_run + invalid park MUST NOT enqueue SPOT_REJECTED
+    assert.equal((await postSpot("W7DRY1/P", "US-65000", { ...env, POTA_BRIDGE_MODE: "dry_run" })).status, 201);
+    assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue").get().c, 0);
+
+    // H1b: sink mode + 200 OK MUST NOT enqueue SPOT_OK
+    assert.equal(
+      (await postSpot("W7SNK1/P", "US-3186", { ...env, POTA_BRIDGE_MODE: "sink", POTA_SINK_URL: "https://example.com/sink" })).status,
+      201
+    );
+    assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue").get().c, 0);
+
+    // H2: Flood 3 distinct invalid-park spots -> capped at ACK_MAX_ENQ_REJECT_GLOBAL_PER_HOUR = 2
+    for (const c of ["W7BAD1/P", "W7BAD2/P", "W7BAD3/P"]) {
+      assert.equal((await postSpot(c, "US-65000", env)).status, 201);
+    }
+    assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue WHERE reason = 5").get().c, 2);
+
+    // Enqueue 1 SPOT_OK AFTER the 2 SPOT_REJECTED rows -> claim MUST still return SPOT_OK first!
+    assert.equal((await postSpot("W1OK1/P", "US-3186", env)).status, 201);
+
+    // H3a: Brand-new Sybil gateway W7SYBL is rejected by 1800s age floor (403)
+    const sybilResp = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/ack/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.13" },
+        body: JSON.stringify({ callsign: "W7SYBL", token: tokSybil, band: "20m" }),
+      }),
+      env
+    );
+    assert.equal(sybilResp.status, 403);
+
+    // H3b: NT7S only monitors 20m -> claiming on 40m is rejected (403)
+    const wrongBandAuth = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/ack/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+        body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "40m" }),
+      }),
+      env
+    );
+    assert.equal(wrongBandAuth.status, 403);
+
+    // H2 priority: NT7S claiming on 20m gets W1OK1 (SPOT_OK) ahead of older W7BAD1/W7BAD2 (SPOT_REJECTED)
+    const okFirst = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(okFirst.ack.target_call, "W1OK1");
+    assert.equal(okFirst.ack.reason, 4);
+
+    // M3: 2-gateway ping-pong stops cleanly at attempts=3 (final failure marks status='failed')
+    db.raw.prepare("UPDATE spot_ack_queue SET created_ts = created_ts - 15").run();
+    const fail1 = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: okFirst.ack.id, outcome: "failed" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(fail1.status, "pending"); // attempt 1 -> pending
+
+    const claim2 = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.12" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(claim2.ack.id, okFirst.ack.id);
+    const fail2 = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.12" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, ack_id: okFirst.ack.id, outcome: "failed" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(fail2.status, "pending"); // attempt 2 -> pending
+
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const claim3 = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(claim3.ack.id, okFirst.ack.id);
+    const fail3 = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: okFirst.ack.id, outcome: "failed" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(fail3.status, "failed"); // attempt 3 -> permanently failed (no infinite ping-pong!)
+
+    // M3b: Gateway cannot re-claim its own expired lease (prevents double RF TX after network blip)
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const cExp = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(cExp.ack.target_call, "W7BAD1");
+    db.raw.prepare("UPDATE spot_ack_queue SET lease_until_ts = lease_until_ts - 120 WHERE id = ?").run(cExp.ack.id);
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const selfReclaim = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.notEqual(selfReclaim.ack?.id, cExp.ack.id, "gateway must not re-claim its own expired lease");
+
+    // M1: Pre-auth IP rate limit blocks brute-force storms (30/min per IP -> 31st gets 429)
+    let got429 = false;
+    for (let i = 0; i < 32; i++) {
+      const r = await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.99" },
+          body: JSON.stringify({ callsign: "NT7S", token: `wrong-guess-${String(i).padStart(4, "0")}`, band: "20m" }),
+        }),
+        env
+      );
+      if (r.status === 429) {
+        got429 = true;
+        break;
+      }
+    }
+    assert.equal(got429, true, "pre-auth per-IP rate limit must trigger 429 on token brute force");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

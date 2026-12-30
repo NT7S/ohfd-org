@@ -40,6 +40,7 @@ import {
   validateHeartbeat,
   validateSpot,
 } from "./validate.js";
+import { claimSpotAck, completeSpotAck, consumeAtomicCap } from "./bridges/ack_queue.js";
 import { dispatchSpotBridges, getAllBridgeStats } from "./bridges/dispatch.js";
 
 const MAX_HEARTBEAT_BYTES = 2048;
@@ -57,7 +58,7 @@ const IP_MAX_SPOTS_PER_MIN = 60;
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, X-OHFD-Token",
 };
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
@@ -1204,6 +1205,66 @@ async function handlePostSpot(request, env, ctx, nowSec) {
 }
 
 /**
+ * POST /api/v1/ack/claim
+ */
+async function handlePostAckClaim(request, env, nowSec) {
+  const ipInfo = await getClientIpInfo(request);
+  const ipCap = await consumeAtomicCap(env.DB, `ack_ip:${ipInfo.rateKeyHash}`, 30, IP_WINDOW_SEC, nowSec);
+  if (!ipCap.allowed) {
+    return jsonResponse({ ok: false, error: "IP rate limit exceeded" }, 429, { "Cache-Control": "no-store" });
+  }
+  const parsed = await readJsonBody(request, 4096);
+  if (!parsed.ok) {
+    return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+  }
+  const body = parsed.data || {};
+  const token =
+    typeof body.token === "string" && body.token.trim()
+      ? body.token
+      : request.headers.get("X-OHFD-Token") || "";
+  const res = await claimSpotAck({
+    env,
+    nowSec,
+    callsignRaw: body.callsign,
+    tokenRaw: token,
+    bandRaw: body.band,
+    logEvent,
+  });
+  return jsonResponse(res.body, res.status, { "Cache-Control": "no-store" });
+}
+
+/**
+ * POST /api/v1/ack/complete
+ */
+async function handlePostAckComplete(request, env, nowSec) {
+  const ipInfo = await getClientIpInfo(request);
+  const ipCap = await consumeAtomicCap(env.DB, `ack_ip:${ipInfo.rateKeyHash}`, 30, IP_WINDOW_SEC, nowSec);
+  if (!ipCap.allowed) {
+    return jsonResponse({ ok: false, error: "IP rate limit exceeded" }, 429, { "Cache-Control": "no-store" });
+  }
+  const parsed = await readJsonBody(request, 4096);
+  if (!parsed.ok) {
+    return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+  }
+  const body = parsed.data || {};
+  const token =
+    typeof body.token === "string" && body.token.trim()
+      ? body.token
+      : request.headers.get("X-OHFD-Token") || "";
+  const res = await completeSpotAck({
+    env,
+    nowSec,
+    callsignRaw: body.callsign,
+    tokenRaw: token,
+    ackIdRaw: body.ack_id,
+    outcomeRaw: body.outcome,
+    detailRaw: body.detail,
+    logEvent,
+  });
+  return jsonResponse(res.body, res.status, { "Cache-Control": "no-store" });
+}
+
+/**
  * GET /api/v1/bridge/stats
  */
 async function handleGetBridgeStats(env, nowSec) {
@@ -1527,6 +1588,14 @@ export default {
         return await handlePostSpot(request, env, ctx, nowSec);
       }
 
+      if (url.pathname === "/api/v1/ack/claim" && request.method === "POST") {
+        return await handlePostAckClaim(request, env, nowSec);
+      }
+
+      if (url.pathname === "/api/v1/ack/complete" && request.method === "POST") {
+        return await handlePostAckComplete(request, env, nowSec);
+      }
+
       if (url.pathname === "/api/v1/bridge/stats" && request.method === "GET") {
         // Normalize cache key to strip query-string cache-busting attempts
         const canonicalReq = new Request(`${url.origin}${url.pathname}`, { method: "GET" });
@@ -1618,6 +1687,10 @@ export default {
       .prepare("DELETE FROM pota_park_cache WHERE fetched_ts < ?")
       .bind(nowSec - 7 * 86400)
       .run();
+    const r7 = await env.DB
+      .prepare("DELETE FROM spot_ack_queue WHERE created_ts < ?")
+      .bind(nowSec - 7 * 86400)
+      .run();
 
     logEvent("info", "cron_prune_complete", {
       spots_deleted: r1.meta?.changes ?? 0,
@@ -1626,6 +1699,7 @@ export default {
       bridge_log_deleted: r4.meta?.changes ?? 0,
       bridge_claims_deleted: r5.meta?.changes ?? 0,
       park_cache_deleted: r6.meta?.changes ?? 0,
+      ack_queue_deleted: r7.meta?.changes ?? 0,
     });
   },
 };
