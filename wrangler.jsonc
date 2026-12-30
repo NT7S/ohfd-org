@@ -40,9 +40,10 @@
     "SITE_NAME": "OHFD Live",
     "PRIMARY_HOST": "ohfd.org",
     "SPOT_RETENTION_DAYS": "30",
-    "POTA_BRIDGE_MODE": "dry_run",
+    "POTA_BRIDGE_MODE": "canary",
     "POTA_CANARY_CALLS": "NT7S,NT7S/P",
-    "POTA_FORCE_TEST_PARK": "0",
+    "POTA_CANARY_SKIMMERS": "NT7S",
+    "POTA_FORCE_TEST_PARK": "1",
     "POTA_MAX_PER_ACTIVATOR_PER_HOUR": "6",
     "POTA_MAX_GLOBAL_PER_HOUR": "30"
   }
