@@ -574,7 +574,7 @@ export async function completeSpotAck({ env, nowSec, callsignRaw, tokenRaw, ackI
   let row;
   try {
     row = await env.DB.prepare(
-      "SELECT id, status, attempts, leased_by, expires_ts, target_call, reason, band FROM spot_ack_queue WHERE id = ?"
+      "SELECT id, status, attempts, leased_by, lease_until_ts, expires_ts, target_call, reason, band FROM spot_ack_queue WHERE id = ?"
     )
       .bind(ackId)
       .first();
@@ -617,8 +617,16 @@ export async function completeSpotAck({ env, nowSec, callsignRaw, tokenRaw, ackI
     return { status: 200, body: { ok: true, status: "sent" } };
   }
 
-  // Failed or skipped: release for another gateway only if enough TTL AND attempts remain
+  // Strict at-most-once RF semantics:
+  // - `outcome === "failed"` means the transmitter was invoked and may have put RF on the air
+  //   (e.g. mid-burst OHFD_ABORT or PTT failure) -> NEVER requeue to `pending`!
+  // - `outcome === "skipped"` means the gateway refused BEFORE keying (e.g. QSY, TX Hold, busy
+  //   slot) -> safe to release to `pending` for another gateway while the lease is still active
+  //   and both TTL and attempt budget remain.
+  const leaseStillActive = nowSec <= Number(row.lease_until_ts || 0);
   const canRetry =
+    outcome === "skipped" &&
+    leaseStillActive &&
     nowSec + ACK_MIN_REMAINING_SEC < Number(row.expires_ts || 0) &&
     Number(row.attempts || 0) < ACK_MAX_ATTEMPTS;
   const nextStatus = canRetry ? "pending" : "failed";

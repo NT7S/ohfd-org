@@ -1728,31 +1728,35 @@ test("POTA bridge review hardening: H1-H6, M1-M5, sink happy path, 3x500 & half-
   const movedBody = await movedHb.json();
   assert.notEqual(movedBody.throttled, true, "token-authenticated IP change must bypass 240s throttle");
   const ipHash = db.raw.prepare("SELECT last_ip_hash FROM skimmers WHERE callsign = 'W7TRST'").get().last_ip_hash;
+  // Anchor simulated processPotaSpot timestamps safely away from the end of the UTC hour so
+  // simSec..simSec + 310 never straddles an hourly rate-limit bucket (even at :55..:59).
+  const simSec = nowSec % 3600 >= 3200 ? nowSec + (3600 - (nowSec % 3600)) + 60 : nowSec;
+  db.raw.prepare("UPDATE skimmers SET last_seen_ts = ? WHERE callsign = 'W7TRST'").run(simSec);
 
   // M5: Headerless spot (ipHash === null) fails closed
   const rNoIp = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash: null,
     env,
-    nowSec,
+    nowSec: simSec,
   });
   assert.equal(rNoIp.action, "rejected_untrusted_skimmer");
 
   // M2: Stale buffered spot (>180s old) rejected
   const rStale = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec - 300, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec - 300, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env,
-    nowSec,
+    nowSec: simSec,
   });
   assert.equal(rStale.action, "rejected_stale_spot");
 
   // M3: dry_run uses isolated keys so it does NOT block subsequent live spot
   const rDry = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec, tx_grid: "FN42gv", telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec, tx_grid: "FN42gv", telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env: { ...env, POTA_BRIDGE_MODE: "dry_run" },
-    nowSec,
+    nowSec: simSec,
   });
   assert.equal(rDry.action, "dry_run");
   const dryLog = db.raw.prepare("SELECT detail FROM spot_bridge_log ORDER BY id DESC LIMIT 1").get();
@@ -1760,63 +1764,63 @@ test("POTA bridge review hardening: H1-H6, M1-M5, sink happy path, 3x500 & half-
 
   // Off mode: 0 work
   const rOff = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env: { ...env, POTA_BRIDGE_MODE: "off" },
-    nowSec,
+    nowSec: simSec,
   });
   assert.equal(rOff.action, "skipped_off");
 
   // Sink mode happy path + live not blocked by prior dry_run!
   const sinkEnv = { ...env, POTA_BRIDGE_MODE: "sink", POTA_BRIDGE_URL: "https://sink.example.com/hook?tok=supersecret" };
   const rSink = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env: sinkEnv,
-    nowSec,
+    nowSec: simSec,
   });
   assert.equal(rSink.action, "bridged_ok");
   assert.equal(mock.posts[0].url, "https://sink.example.com/hook?tok=supersecret");
 
   // H4: Non-QRT spot missing freq_hz MUST NOT inherit existing claim's last_freq_khz
   const rMissingFreq = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec + 70, telemetry: { mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec + 70, telemetry: { mode: "CW", activity_ref: 3186 } },
     ipHash,
     env,
-    nowSec: nowSec + 70,
+    nowSec: simSec + 70,
   });
   assert.equal(rMissingFreq.action, "rejected_invalid_payload");
 
   // Cooldown boundary: 299s deduped, 300s allowed; QRT followed by re-spot at +60s
   const r299 = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec + 299, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec + 299, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env,
-    nowSec: nowSec + 299,
+    nowSec: simSec + 299,
   });
   assert.equal(r299.action, "deduped_multi_skimmer");
 
   const r300 = await processPotaSpot({
-    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec + 300, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "NT7S/P", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec + 300, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env,
-    nowSec: nowSec + 300,
+    nowSec: simSec + 300,
   });
   assert.equal(r300.action, "bridged_ok");
 
   // M1: Global hourly cap (2/hr already reached) blocks K7NEXT and refunds K7NEXT's activator quota!
   const rGlobalCap = await processPotaSpot({
-    spot: { tx_call: "K7NEXT", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: nowSec + 310, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "K7NEXT", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: simSec + 310, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env,
-    nowSec: nowSec + 310,
+    nowSec: simSec + 310,
   });
   assert.equal(rGlobalCap.action, "rejected_rate_limit");
   const actRlRow = db.raw.prepare("SELECT count FROM rate_limits WHERE key = 'pota_act:K7NEXT'").get();
   assert.equal(actRlRow.count, 0, "global cap rejection must refund activator quota");
 
   // H5: GET /park malformed 200 HTML does NOT poison cache; 403 immediately trips circuit breaker
-  const tNextHr = nowSec + 4000;
+  const tNextHr = simSec + 4000;
   db.raw.prepare("UPDATE skimmers SET last_seen_ts = ? WHERE callsign = 'W7TRST'").run(tNextHr);
   mock.parkResponses["US-4444"] = { status: 200, rawBody: "<html>WAF challenge</html>" };
   const rHtml = await processPotaSpot({
@@ -2499,7 +2503,7 @@ test("Closed-loop Spot-ACK queue: auth, hearing priority, atomic lease, failure 
   };
 
   try {
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(Date.now()).toISOString();
 
     // 1) dry_run mode MUST NOT enqueue any ACK
     const dryEnv = { ...env, POTA_BRIDGE_MODE: "dry_run" };
@@ -2672,19 +2676,19 @@ test("Closed-loop Spot-ACK queue: auth, hearing priority, atomic lease, failure 
     );
     assert.equal(stealComplete.status, 409);
 
-    // 9) Failure handoff: NT7S reports outcome="failed" -> returns to pending with last_failed_by="NT7S"
-    const failA = await (
+    // 9) Pre-TX skip handoff: NT7S reports outcome="skipped" (never keyed) -> returns to pending with last_failed_by="NT7S"
+    const skipA = await (
       await worker.fetch(
         new Request("https://ohfd.org/api/v1/ack/complete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: claimA.ack.id, outcome: "failed", detail: "tx_hold" }),
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: claimA.ack.id, outcome: "skipped", detail: "tx_hold" }),
         }),
         env
       )
     ).json();
-    assert.equal(failA.ok, true);
-    assert.equal(failA.status, "pending");
+    assert.equal(skipA.ok, true);
+    assert.equal(skipA.status, "pending");
 
     // Age created_ts by 15s so K7GW is eligible; concurrent claims from NT7S and K7GW:
     // NT7S skips row 0 (last_failed_by="NT7S") and takes row 1, while K7GW rescues row 0!
@@ -2810,7 +2814,7 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
   };
 
   try {
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(Date.now()).toISOString();
     const postSpot = (call, ref, useEnv) =>
       worker.fetch(
         new Request("https://ohfd.org/api/v1/spot", {
@@ -2890,19 +2894,19 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
     assert.equal(okFirst.ack.target_call, "W1OK1");
     assert.equal(okFirst.ack.reason, 4);
 
-    // M3: 2-gateway ping-pong stops cleanly at attempts=3 (final failure marks status='failed')
+    // M3: 2-gateway pre-TX skip ping-pong stops cleanly at attempts=3 (final skip marks status='failed')
     db.raw.prepare("UPDATE spot_ack_queue SET created_ts = created_ts - 15").run();
-    const fail1 = await (
+    const skip1 = await (
       await worker.fetch(
         new Request("https://ohfd.org/api/v1/ack/complete", {
           method: "POST",
           headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
-          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: okFirst.ack.id, outcome: "failed" }),
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: okFirst.ack.id, outcome: "skipped" }),
         }),
         env
       )
     ).json();
-    assert.equal(fail1.status, "pending"); // attempt 1 -> pending
+    assert.equal(skip1.status, "pending"); // attempt 1 -> pending
 
     const claim2 = await (
       await worker.fetch(
@@ -2915,17 +2919,17 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
       )
     ).json();
     assert.equal(claim2.ack.id, okFirst.ack.id);
-    const fail2 = await (
+    const skip2 = await (
       await worker.fetch(
         new Request("https://ohfd.org/api/v1/ack/complete", {
           method: "POST",
           headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.12" },
-          body: JSON.stringify({ callsign: "K7GW", token: tokB, ack_id: okFirst.ack.id, outcome: "failed" }),
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, ack_id: okFirst.ack.id, outcome: "skipped" }),
         }),
         env
       )
     ).json();
-    assert.equal(fail2.status, "pending"); // attempt 2 -> pending
+    assert.equal(skip2.status, "pending"); // attempt 2 -> pending
 
     db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
     const claim3 = await (
@@ -2939,17 +2943,65 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
       )
     ).json();
     assert.equal(claim3.ack.id, okFirst.ack.id);
-    const fail3 = await (
+    const skip3 = await (
       await worker.fetch(
         new Request("https://ohfd.org/api/v1/ack/complete", {
           method: "POST",
           headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
-          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: okFirst.ack.id, outcome: "failed" }),
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: okFirst.ack.id, outcome: "skipped" }),
         }),
         env
       )
     ).json();
-    assert.equal(fail3.status, "failed"); // attempt 3 -> permanently failed (no infinite ping-pong!)
+    assert.equal(skip3.status, "failed"); // attempt 3 -> permanently failed (no infinite ping-pong!)
+
+    // Abort-after-keying (`outcome: "failed"`): NEVER requeued to `pending`, so no peer can double-TX!
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const cFail = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(cFail.ack.target_call, "W7BAD1");
+    const abortAfterKey = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+          body: JSON.stringify({ callsign: "NT7S", token: tokA, ack_id: cFail.ack.id, outcome: "failed", detail: "aborted" }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(abortAfterKey.status, "failed", "post-keying abort/failure must be terminal, never requeued");
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const peerAfterAbort = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.12" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.notEqual(peerAfterAbort.ack?.id, cFail.ack.id, "peer must never reclaim an ACK that failed after keying");
+    // Release K7GW's claim on W7BAD2 so expired-lease check below exercises W7BAD2 cleanly
+    if (peerAfterAbort.ack) {
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.12" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, ack_id: peerAfterAbort.ack.id, outcome: "skipped" }),
+        }),
+        env
+      );
+    }
 
     // M3b: Expired uncompleted lease is NEVER silently reclaimed by ANY gateway (self OR peer),
     // preventing duplicate RF TX if /api/v1/ack/complete was lost after a real key-up!
@@ -2964,7 +3016,7 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
         env
       )
     ).json();
-    assert.equal(cExp.ack.target_call, "W7BAD1");
+    assert.equal(cExp.ack.target_call, "W7BAD2");
     db.raw.prepare("UPDATE spot_ack_queue SET lease_until_ts = lease_until_ts - 120 WHERE id = ?").run(cExp.ack.id);
     db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
     const selfReclaim = await (
