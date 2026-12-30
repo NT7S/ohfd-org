@@ -40,7 +40,7 @@ import {
   validateHeartbeat,
   validateSpot,
 } from "./validate.js";
-import { claimSpotAck, completeSpotAck, consumeAtomicCap } from "./bridges/ack_queue.js";
+import { claimSpotAck, completeSpotAck, consumeAtomicCap, isMissingAckTableError } from "./bridges/ack_queue.js";
 import { dispatchSpotBridges, getAllBridgeStats } from "./bridges/dispatch.js";
 
 const MAX_HEARTBEAT_BYTES = 2048;
@@ -1687,10 +1687,16 @@ export default {
       .prepare("DELETE FROM pota_park_cache WHERE fetched_ts < ?")
       .bind(nowSec - 7 * 86400)
       .run();
-    const r7 = await env.DB
-      .prepare("DELETE FROM spot_ack_queue WHERE created_ts < ?")
-      .bind(nowSec - 7 * 86400)
-      .run();
+    let ackDeleted = 0;
+    try {
+      const r7 = await env.DB
+        .prepare("DELETE FROM spot_ack_queue WHERE created_ts < ?")
+        .bind(nowSec - 7 * 86400)
+        .run();
+      ackDeleted = r7.meta?.changes ?? 0;
+    } catch (err) {
+      if (!isMissingAckTableError(err)) throw err;
+    }
 
     logEvent("info", "cron_prune_complete", {
       spots_deleted: r1.meta?.changes ?? 0,
@@ -1699,7 +1705,7 @@ export default {
       bridge_log_deleted: r4.meta?.changes ?? 0,
       bridge_claims_deleted: r5.meta?.changes ?? 0,
       park_cache_deleted: r6.meta?.changes ?? 0,
-      ack_queue_deleted: r7.meta?.changes ?? 0,
+      ack_queue_deleted: ackDeleted,
     });
   },
 };

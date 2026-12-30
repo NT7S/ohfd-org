@@ -32,6 +32,7 @@ import {
 import {
   ACK_REASON_SPOT_OK,
   ACK_REASON_SPOT_REJECTED,
+  enqueueSpotAck,
   normalizeAckTargetCall,
 } from "../src/bridges/ack_queue.js";
 import worker, { normalizeClientIp } from "../src/index.js";
@@ -1391,8 +1392,10 @@ test("POTA bridge chaos: invalid/inactive park cache, canary K-TEST, QSY/QRT, ra
   const skRow = db.raw.prepare("SELECT last_ip_hash FROM skimmers WHERE callsign = 'AA0NT'").get();
   const ipHash = skRow.last_ip_hash;
   const rawNow = Math.floor(Date.now() / 1000);
-  // Keep test timestamps inside a single fixed hourly rate-limit bucket (avoid :58/:59 boundary flake)
-  const t0 = rawNow - (rawNow % 3600) + 600;
+  // Keep t0 >= rawNow (so live /api/v1/bridge/stats sees open_until_ts in the future at EVERY
+  // minute of the hour) while avoiding the last 5 minutes where t0 + 200 crosses an hourly bucket.
+  const secInHour = rawNow % 3600;
+  const t0 = secInHour >= 3300 ? rawNow + (3600 - secInHour) + 60 : rawNow;
   db.raw.prepare("UPDATE skimmers SET first_seen_ts = ?, last_seen_ts = ? WHERE callsign = 'AA0NT'").run(t0, t0);
 
   // 1. Canary rejects non-allowlisted activator AND baseCall suffix wildcard NT7S/M (M2)
@@ -2447,6 +2450,7 @@ test("Closed-loop Spot-ACK queue: auth, hearing priority, atomic lease, failure 
     ...createEnv(db),
     POTA_BRIDGE_MODE: "live",
     POTA_MIN_SKIMMER_AGE_SEC: "0",
+    ACK_MIN_GATEWAY_AGE_SEC: "0",
     POTA_FORCE_TEST_PARK: "0",
   };
 
@@ -2947,7 +2951,8 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
     ).json();
     assert.equal(fail3.status, "failed"); // attempt 3 -> permanently failed (no infinite ping-pong!)
 
-    // M3b: Gateway cannot re-claim its own expired lease (prevents double RF TX after network blip)
+    // M3b: Expired uncompleted lease is NEVER silently reclaimed by ANY gateway (self OR peer),
+    // preventing duplicate RF TX if /api/v1/ack/complete was lost after a real key-up!
     db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
     const cExp = await (
       await worker.fetch(
@@ -2973,6 +2978,92 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
       )
     ).json();
     assert.notEqual(selfReclaim.ack?.id, cExp.ack.id, "gateway must not re-claim its own expired lease");
+    db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
+    const peerReclaim = await (
+      await worker.fetch(
+        new Request("https://ohfd.org/api/v1/ack/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.12" },
+          body: JSON.stringify({ callsign: "K7GW", token: tokB, band: "20m" }),
+        }),
+        env
+      )
+    ).json();
+    assert.notEqual(peerReclaim.ack?.id, cExp.ack.id, "peer gateway must not silently re-claim an expired uncompleted lease");
+
+    // Concurrent spots straddling a 180 s bucket boundary (t=179 and t=180) enqueue at most 1 row
+    const [e1, e2] = await Promise.all([
+      enqueueSpotAck({
+        env,
+        nowSec: 1800000179,
+        bridge: "pota",
+        targetCallRaw: "W1BND/P",
+        reason: ACK_REASON_SPOT_OK,
+        band: "20m",
+        rxCall: "NT7S",
+        reference: "US-3186",
+      }),
+      enqueueSpotAck({
+        env,
+        nowSec: 1800000180,
+        bridge: "pota",
+        targetCallRaw: "W1BND/P",
+        reason: ACK_REASON_SPOT_OK,
+        band: "20m",
+        rxCall: "K7GW",
+        reference: "US-3186",
+      }),
+    ]);
+    assert.equal(Number(e1.enqueued) + Number(e2.enqueued), 1, "concurrent 180s boundary enqueues must produce exactly 1 row");
+
+    // POTA_MIN_SKIMMER_AGE_SEC=0 must NOT bypass ACK_MIN_GATEWAY_AGE_SEC default 1800s floor
+    const decoupledEnv = { ...env, POTA_MIN_SKIMMER_AGE_SEC: "0" };
+    delete decoupledEnv.ACK_MIN_GATEWAY_AGE_SEC;
+    const sybilWithPotaZero = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/ack/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.13" },
+        body: JSON.stringify({ callsign: "W7SYBL", token: tokSybil, band: "20m" }),
+      }),
+      decoupledEnv
+    );
+    assert.equal(sybilWithPotaZero.status, 403, "POTA_MIN_SKIMMER_AGE_SEC=0 must not disable ACK 1800s age floor");
+
+    // Pre-migration-0005 safety: DB with only 0001-0004 applied must never 500 on stats/claim/cron
+    const preDb = new DatabaseSync(":memory:");
+    for (const f of ["0001_init.sql", "0002_skimmer_band_ts.sql", "0003_spot_bridges.sql", "0004_skimmer_dual_stack.sql"]) {
+      preDb.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+    }
+    const wrapPre = (sql, params = []) => ({
+      bind(...a) { return wrapPre(sql, a); },
+      async first() { return preDb.prepare(sql).get(...params) ?? null; },
+      async all() { return { results: preDb.prepare(sql).all(...params) }; },
+      async run() { const i = preDb.prepare(sql).run(...params); return { success: true, meta: { changes: Number(i.changes || 0) } }; },
+    });
+    const preEnv = createEnv({ raw: preDb, prepare: (sql) => wrapPre(sql) });
+    await worker.fetch(
+      new Request("https://ohfd.org/api/v1/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+        body: JSON.stringify({ callsign: "NT7S", grid: "CN85kc", bands: ["20m"], software: "ohf-modemd", token: tokA }),
+      }),
+      preEnv
+    );
+    preDb.prepare("UPDATE skimmers SET first_seen_ts = first_seen_ts - 3600 WHERE callsign = 'NT7S'").run();
+    const preStats = await worker.fetch(new Request("https://ohfd.org/api/v1/bridge/stats"), preEnv);
+    assert.equal(preStats.status, 200);
+    const preStatsJson = await preStats.json();
+    assert.equal(preStatsJson.bridges.ack_queue.migration_pending, true);
+    const preClaim = await worker.fetch(
+      new Request("https://ohfd.org/api/v1/ack/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
+        body: JSON.stringify({ callsign: "NT7S", token: tokA, band: "20m" }),
+      }),
+      preEnv
+    );
+    assert.equal(preClaim.status, 503);
+    await worker.scheduled({}, preEnv);
 
     // M1: Pre-auth IP rate limit blocks brute-force storms (30/min per IP -> 31st gets 429)
     let got429 = false;

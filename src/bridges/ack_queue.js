@@ -30,7 +30,7 @@ export const ACK_LEASE_SEC = 60;
 export const ACK_MIN_REMAINING_SEC = 35; // Must exceed 27.52 s OHFD30 burst + TX overhead
 export const ACK_HEARING_PRIORITY_SEC = 10;
 export const ACK_CLAIM_WINDOW_SEC = 5;
-export const ACK_GATEWAY_ONLINE_WINDOW_SEC = 3600;
+export const ACK_GATEWAY_ONLINE_WINDOW_SEC = 900; // Matches ONLINE_WINDOW_SEC (15 min)
 export const ACK_DEFAULT_MIN_GATEWAY_AGE_SEC = 1800;
 export const ACK_MAX_SENT_PER_GATEWAY_PER_HOUR = 30;
 export const ACK_MAX_ATTEMPTS = 3;
@@ -112,11 +112,12 @@ function parseMinGatewayAgeSec(env) {
     const n = Number(env.ACK_MIN_GATEWAY_AGE_SEC);
     if (Number.isFinite(n) && n >= 0) return Math.floor(n);
   }
-  if (env?.POTA_MIN_SKIMMER_AGE_SEC !== undefined && String(env.POTA_MIN_SKIMMER_AGE_SEC).trim() !== "") {
-    const n = Number(env.POTA_MIN_SKIMMER_AGE_SEC);
-    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
-  }
   return ACK_DEFAULT_MIN_GATEWAY_AGE_SEC;
+}
+
+export function isMissingAckTableError(err) {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return /no such table:\s*spot_ack_queue/i.test(msg);
 }
 
 export async function consumeAtomicCap(db, key, limit, windowSec, nowSec) {
@@ -175,15 +176,32 @@ export async function enqueueSpotAck({
     return { enqueued: false, reason: "invalid_rx_call" };
   }
 
-  // Rolling 3-minute deduplication (closes fixed bucket-edge double-enqueue race)
-  const recentDup = await env.DB.prepare(
-    "SELECT id FROM spot_ack_queue " +
-      "WHERE target_call = ? AND band = ? AND reason = ? AND created_ts >= ? LIMIT 1"
-  )
-    .bind(targetCall, cleanBand, reason, nowSec - ACK_TTL_SEC)
-    .first();
-  if (recentDup) {
-    return { enqueued: false, reason: "deduped_rolling" };
+  // Atomic rolling 3-minute deduplication + insert in a single SQL statement so concurrent
+  // enqueues straddling a 180 s boundary (e.g. t=179 and t=180) can never insert two rows.
+  const bucket = Math.floor(nowSec / ACK_TTL_SEC);
+  const dedupeKey = `${bridge}:${targetCall}:${cleanBand}:${reason}:${bucket}`;
+  const expiresTs = nowSec + ACK_TTL_SEC;
+  const txPos = txGrid ? gridToLatLon(txGrid) : null;
+  const refClean = reference ? cleanText(reference, 24) : null;
+  const snrVal = typeof rxSnrDb === "number" && Number.isFinite(rxSnrDb) ? rxSnrDb : null;
+
+  // Fast pre-check before consuming rate-limit caps (the INSERT WHERE NOT EXISTS below enforces
+  // the actual race-free invariant).
+  try {
+    const recentDup = await env.DB.prepare(
+      "SELECT id FROM spot_ack_queue " +
+        "WHERE target_call = ? AND band = ? AND reason = ? AND created_ts >= ? LIMIT 1"
+    )
+      .bind(targetCall, cleanBand, reason, nowSec - ACK_TTL_SEC)
+      .first();
+    if (recentDup) {
+      return { enqueued: false, reason: "deduped_rolling" };
+    }
+  } catch (err) {
+    if (isMissingAckTableError(err)) {
+      return { enqueued: false, reason: "migration_pending" };
+    }
+    throw err;
   }
 
   // Anti-flood hourly caps (separate tighter caps for SPOT_REJECTED so invalid parks can never flood RF)
@@ -257,33 +275,42 @@ export async function enqueueSpotAck({
     return { enqueued: false, reason: "global_cap" };
   }
 
-  const bucket = Math.floor(nowSec / ACK_TTL_SEC);
-  const dedupeKey = `${bridge}:${targetCall}:${cleanBand}:${reason}:${bucket}`;
-  const expiresTs = nowSec + ACK_TTL_SEC;
-  const txPos = txGrid ? gridToLatLon(txGrid) : null;
-  const refClean = reference ? cleanText(reference, 24) : null;
-  const snrVal = typeof rxSnrDb === "number" && Number.isFinite(rxSnrDb) ? rxSnrDb : null;
-
-  const ins = await env.DB.prepare(
-    "INSERT OR IGNORE INTO spot_ack_queue " +
-      "(dedupe_key, created_ts, expires_ts, target_call, reason, band, rx_call_best, rx_snr_db, tx_grid, tx_lat, tx_lon, reference, status, attempts) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0)"
-  )
-    .bind(
-      dedupeKey,
-      nowSec,
-      expiresTs,
-      targetCall,
-      reason,
-      cleanBand,
-      rxCallClean,
-      snrVal,
-      txGrid ? cleanText(txGrid, 8) : null,
-      txPos ? txPos.lat : null,
-      txPos ? txPos.lon : null,
-      refClean
+  let ins;
+  try {
+    ins = await env.DB.prepare(
+      "INSERT OR IGNORE INTO spot_ack_queue " +
+        "(dedupe_key, created_ts, expires_ts, target_call, reason, band, rx_call_best, rx_snr_db, tx_grid, tx_lat, tx_lon, reference, status, attempts) " +
+        "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0 " +
+        "WHERE NOT EXISTS (" +
+        "  SELECT 1 FROM spot_ack_queue " +
+        "  WHERE target_call = ? AND band = ? AND reason = ? AND created_ts >= ?" +
+        ")"
     )
-    .run();
+      .bind(
+        dedupeKey,
+        nowSec,
+        expiresTs,
+        targetCall,
+        reason,
+        cleanBand,
+        rxCallClean,
+        snrVal,
+        txGrid ? cleanText(txGrid, 8) : null,
+        txPos ? txPos.lat : null,
+        txPos ? txPos.lon : null,
+        refClean,
+        targetCall,
+        cleanBand,
+        reason,
+        nowSec - ACK_TTL_SEC
+      )
+      .run();
+  } catch (err) {
+    if (isMissingAckTableError(err)) {
+      return { enqueued: false, reason: "migration_pending" };
+    }
+    throw err;
+  }
 
   const enqueued = (ins.meta?.changes ?? 0) > 0;
   if (enqueued) {
@@ -408,104 +435,112 @@ export async function claimSpotAck({ env, nowSec, callsignRaw, tokenRaw, bandRaw
     return { status: 200, body: { ok: true, ack: null, throttled: "hourly_gateway_cap" } };
   }
 
-  // Quick pre-check (also enforced atomically inside the CAS UPDATE WHERE clause below)
-  const activeLease = await env.DB.prepare(
-    "SELECT id FROM spot_ack_queue WHERE status = 'leased' AND leased_by = ? AND lease_until_ts >= ? LIMIT 1"
-  )
-    .bind(gwCall, nowSec)
-    .first();
-  if (activeLease) {
-    return { status: 200, body: { ok: true, ack: null, throttled: "active_lease_exists" } };
-  }
-
-  const minExpiresTs = nowSec + ACK_MIN_REMAINING_SEC;
-  // Prioritize confirmed ACKs (SPOT_OK / CHECKIN_OK / EMCOMM_ACK) ahead of SPOT_REJECTED,
-  // then prefer the exact hearing skimmer (`rx_call_best`), then FIFO (`created_ts ASC`).
-  const candidates = await env.DB.prepare(
-    "SELECT id, target_call, reason, band, rx_call_best, rx_snr_db, reference, created_ts, expires_ts " +
-      "FROM spot_ack_queue " +
-      "WHERE band = ? " +
-      "  AND expires_ts > ? " +
-      "  AND attempts < ? " +
-      "  AND (status = 'pending' OR (status = 'leased' AND lease_until_ts < ? AND COALESCE(leased_by, '') != ?)) " +
-      "  AND (rx_call_best = ? OR (? - created_ts) >= ?) " +
-      "  AND COALESCE(last_failed_by, '') != ? " +
-      "ORDER BY " +
-      "  CASE WHEN reason = ? THEN 1 ELSE 0 END ASC, " +
-      "  CASE WHEN rx_call_best = ? THEN 0 ELSE 1 END ASC, " +
-      "  created_ts ASC " +
-      "LIMIT 5"
-  )
-    .bind(
-      band,
-      minExpiresTs,
-      ACK_MAX_ATTEMPTS,
-      nowSec,
-      gwCall,
-      gwCall,
-      nowSec,
-      ACK_HEARING_PRIORITY_SEC,
-      gwCall,
-      ACK_REASON_SPOT_REJECTED,
-      gwCall
+  // Quick pre-check (also enforced atomically inside the CAS UPDATE WHERE clause below).
+  // Gracefully returns 503 if migration 0005 has not yet been applied to D1.
+  try {
+    const activeLease = await env.DB.prepare(
+      "SELECT id FROM spot_ack_queue WHERE status = 'leased' AND leased_by = ? AND lease_until_ts >= ? LIMIT 1"
     )
-    .all();
+      .bind(gwCall, nowSec)
+      .first();
+    if (activeLease) {
+      return { status: 200, body: { ok: true, ack: null, throttled: "active_lease_exists" } };
+    }
 
-  const leaseUntil = nowSec + ACK_LEASE_SEC;
-  for (const cand of candidates.results || []) {
-    const upd = await env.DB.prepare(
-      "UPDATE spot_ack_queue " +
-        "SET status = 'leased', attempts = attempts + 1, leased_by = ?, leased_ts = ?, lease_until_ts = ? " +
-        "WHERE id = ? " +
+    const minExpiresTs = nowSec + ACK_MIN_REMAINING_SEC;
+    // Strict at-most-once RF semantics: only `status = 'pending'` rows (freshly enqueued or
+    // explicitly released via `/api/v1/ack/complete` with outcome=failed/skipped) may be claimed.
+    // An expired lease with no completion is NEVER silently re-claimed by another gateway, so a
+    // lost `/complete` after a real RF transmission can never cause a duplicate on-air ACK.
+    // Prioritize confirmed ACKs (SPOT_OK / CHECKIN_OK / EMCOMM_ACK) ahead of SPOT_REJECTED,
+    // then prefer the exact hearing skimmer (`rx_call_best`), then FIFO (`created_ts ASC`).
+    const candidates = await env.DB.prepare(
+      "SELECT id, target_call, reason, band, rx_call_best, rx_snr_db, reference, created_ts, expires_ts " +
+        "FROM spot_ack_queue " +
+        "WHERE band = ? " +
+        "  AND status = 'pending' " +
         "  AND expires_ts > ? " +
         "  AND attempts < ? " +
-        "  AND (status = 'pending' OR (status = 'leased' AND lease_until_ts < ? AND COALESCE(leased_by, '') != ?)) " +
-        "  AND NOT EXISTS (SELECT 1 FROM spot_ack_queue WHERE status = 'leased' AND leased_by = ? AND lease_until_ts >= ?)"
+        "  AND (rx_call_best = ? OR (? - created_ts) >= ?) " +
+        "  AND COALESCE(last_failed_by, '') != ? " +
+        "ORDER BY " +
+        "  CASE WHEN reason = ? THEN 1 ELSE 0 END ASC, " +
+        "  CASE WHEN rx_call_best = ? THEN 0 ELSE 1 END ASC, " +
+        "  created_ts ASC " +
+        "LIMIT 5"
     )
       .bind(
-        gwCall,
-        nowSec,
-        leaseUntil,
-        cand.id,
+        band,
         minExpiresTs,
         ACK_MAX_ATTEMPTS,
+        gwCall,
         nowSec,
+        ACK_HEARING_PRIORITY_SEC,
         gwCall,
-        gwCall,
-        nowSec
+        ACK_REASON_SPOT_REJECTED,
+        gwCall
       )
-      .run();
+      .all();
 
-    if ((upd.meta?.changes ?? 0) === 1) {
-      logEvent?.("info", "spot_ack_claimed", {
-        ack_id: cand.id,
-        gateway: gwCall,
-        target_call: cand.target_call,
-        reason: ackReasonLabel(cand.reason),
-        band: cand.band,
-      });
-      return {
-        status: 200,
-        body: {
-          ok: true,
-          ack: {
-            id: cand.id,
-            target_call: cand.target_call,
-            reason: cand.reason,
-            reason_label: ackReasonLabel(cand.reason),
-            band: cand.band,
-            tier: "OHFD30",
-            reference: cand.reference || null,
-            created_ts: cand.created_ts,
-            expires_ts: cand.expires_ts,
-            lease_until_ts: leaseUntil,
+    const leaseUntil = nowSec + ACK_LEASE_SEC;
+    for (const cand of candidates.results || []) {
+      const upd = await env.DB.prepare(
+        "UPDATE spot_ack_queue " +
+          "SET status = 'leased', attempts = attempts + 1, leased_by = ?, leased_ts = ?, lease_until_ts = ? " +
+          "WHERE id = ? " +
+          "  AND status = 'pending' " +
+          "  AND expires_ts > ? " +
+          "  AND attempts < ? " +
+          "  AND NOT EXISTS (SELECT 1 FROM spot_ack_queue WHERE status = 'leased' AND leased_by = ? AND lease_until_ts >= ?)"
+      )
+        .bind(
+          gwCall,
+          nowSec,
+          leaseUntil,
+          cand.id,
+          minExpiresTs,
+          ACK_MAX_ATTEMPTS,
+          gwCall,
+          nowSec
+        )
+        .run();
+
+      if ((upd.meta?.changes ?? 0) === 1) {
+        logEvent?.("info", "spot_ack_claimed", {
+          ack_id: cand.id,
+          gateway: gwCall,
+          target_call: cand.target_call,
+          reason: ackReasonLabel(cand.reason),
+          band: cand.band,
+        });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            ack: {
+              id: cand.id,
+              target_call: cand.target_call,
+              reason: cand.reason,
+              reason_label: ackReasonLabel(cand.reason),
+              band: cand.band,
+              tier: "OHFD30",
+              reference: cand.reference || null,
+              created_ts: cand.created_ts,
+              expires_ts: cand.expires_ts,
+              lease_until_ts: leaseUntil,
+            },
           },
-        },
-      };
+        };
+      }
     }
-  }
 
-  return { status: 200, body: { ok: true, ack: null } };
+    return { status: 200, body: { ok: true, ack: null } };
+  } catch (err) {
+    if (isMissingAckTableError(err)) {
+      return { status: 503, body: { ok: false, error: "Spot-ACK queue migration pending" } };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -536,11 +571,19 @@ export async function completeSpotAck({ env, nowSec, callsignRaw, tokenRaw, ackI
   }
   const detail = detailRaw ? cleanText(detailRaw, 160) : null;
 
-  const row = await env.DB.prepare(
-    "SELECT id, status, attempts, leased_by, expires_ts, target_call, reason, band FROM spot_ack_queue WHERE id = ?"
-  )
-    .bind(ackId)
-    .first();
+  let row;
+  try {
+    row = await env.DB.prepare(
+      "SELECT id, status, attempts, leased_by, expires_ts, target_call, reason, band FROM spot_ack_queue WHERE id = ?"
+    )
+      .bind(ackId)
+      .first();
+  } catch (err) {
+    if (isMissingAckTableError(err)) {
+      return { status: 503, body: { ok: false, error: "Spot-ACK queue migration pending" } };
+    }
+    throw err;
+  }
 
   if (!row) {
     return { status: 404, body: { ok: false, error: "ACK item not found" } };
@@ -607,49 +650,64 @@ export async function completeSpotAck({ env, nowSec, callsignRaw, tokenRaw, ackI
 export async function getAckQueueStats(env, nowSec) {
   const enabled = String(env?.ACK_QUEUE_ENABLED ?? "1").trim() !== "0";
   const since24h = nowSec - 86400;
-  const counts = await env.DB.prepare(
-    "SELECT " +
-      "  SUM(CASE WHEN ((status = 'pending') OR (status = 'leased' AND lease_until_ts < ?)) AND expires_ts > ? AND attempts < ? THEN 1 ELSE 0 END) AS pending, " +
-      "  SUM(CASE WHEN status = 'leased' AND lease_until_ts >= ? THEN 1 ELSE 0 END) AS leased, " +
-      "  SUM(CASE WHEN status = 'sent' AND sent_ts >= ? THEN 1 ELSE 0 END) AS sent_24h, " +
-      "  SUM(CASE WHEN status = 'failed' AND created_ts >= ? THEN 1 ELSE 0 END) AS failed_24h " +
-      "FROM spot_ack_queue"
-  )
-    .bind(nowSec, nowSec, ACK_MAX_ATTEMPTS, nowSec, since24h, since24h)
-    .first();
+  try {
+    const counts = await env.DB.prepare(
+      "SELECT " +
+        "  SUM(CASE WHEN status = 'pending' AND expires_ts > ? AND attempts < ? THEN 1 ELSE 0 END) AS pending, " +
+        "  SUM(CASE WHEN status = 'leased' AND lease_until_ts >= ? THEN 1 ELSE 0 END) AS leased, " +
+        "  SUM(CASE WHEN status = 'sent' AND sent_ts >= ? THEN 1 ELSE 0 END) AS sent_24h, " +
+        "  SUM(CASE WHEN status = 'failed' AND created_ts >= ? THEN 1 ELSE 0 END) AS failed_24h " +
+        "FROM spot_ack_queue"
+    )
+      .bind(nowSec, ACK_MAX_ATTEMPTS, nowSec, since24h, since24h)
+      .first();
 
-  const recent = await env.DB.prepare(
-    "SELECT id, created_ts, expires_ts, target_call, reason, band, rx_call_best, reference, status, attempts, leased_by, lease_until_ts, sent_ts " +
-      "FROM spot_ack_queue ORDER BY id DESC LIMIT 10"
-  ).all();
+    const recent = await env.DB.prepare(
+      "SELECT id, created_ts, expires_ts, target_call, reason, band, rx_call_best, reference, status, attempts, leased_by, lease_until_ts, sent_ts " +
+        "FROM spot_ack_queue ORDER BY id DESC LIMIT 10"
+    ).all();
 
-  return {
-    enabled,
-    pending: Number(counts?.pending || 0),
-    leased: Number(counts?.leased || 0),
-    sent_24h: Number(counts?.sent_24h || 0),
-    failed_24h: Number(counts?.failed_24h || 0),
-    recent: (recent.results || []).map((r) => {
-      let displayStatus = r.status;
-      if (r.status === "pending" && Number(r.expires_ts || 0) <= nowSec) {
-        displayStatus = "expired";
-      } else if (r.status === "leased" && Number(r.lease_until_ts || 0) < nowSec) {
-        displayStatus = Number(r.expires_ts || 0) <= nowSec ? "expired" : "pending";
-      }
+    return {
+      enabled,
+      pending: Number(counts?.pending || 0),
+      leased: Number(counts?.leased || 0),
+      sent_24h: Number(counts?.sent_24h || 0),
+      failed_24h: Number(counts?.failed_24h || 0),
+      recent: (recent.results || []).map((r) => {
+        let displayStatus = r.status;
+        if (r.status === "pending" && Number(r.expires_ts || 0) <= nowSec) {
+          displayStatus = "expired";
+        } else if (r.status === "leased" && Number(r.lease_until_ts || 0) < nowSec) {
+          displayStatus = "expired";
+        }
+        return {
+          id: r.id,
+          created_utc: new Date(r.created_ts * 1000).toISOString(),
+          target_call: r.target_call,
+          reason: r.reason,
+          reason_label: ackReasonLabel(r.reason),
+          band: r.band,
+          rx_call_best: r.rx_call_best,
+          reference: r.reference || null,
+          status: displayStatus,
+          attempts: Number(r.attempts || 0),
+          gateway: r.leased_by || null,
+          sent_utc: r.sent_ts ? new Date(r.sent_ts * 1000).toISOString() : null,
+        };
+      }),
+    };
+  } catch (err) {
+    if (isMissingAckTableError(err)) {
       return {
-        id: r.id,
-        created_utc: new Date(r.created_ts * 1000).toISOString(),
-        target_call: r.target_call,
-        reason: r.reason,
-        reason_label: ackReasonLabel(r.reason),
-        band: r.band,
-        rx_call_best: r.rx_call_best,
-        reference: r.reference || null,
-        status: displayStatus,
-        attempts: Number(r.attempts || 0),
-        gateway: r.leased_by || null,
-        sent_utc: r.sent_ts ? new Date(r.sent_ts * 1000).toISOString() : null,
+        enabled: false,
+        migration_pending: true,
+        pending: 0,
+        leased: 0,
+        sent_24h: 0,
+        failed_24h: 0,
+        recent: [],
       };
-    }),
-  };
+    }
+    throw err;
+  }
 }
