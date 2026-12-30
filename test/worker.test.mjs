@@ -30,6 +30,20 @@ import {
   processPotaSpot,
 } from "../src/bridges/pota.js";
 import worker, { normalizeClientIp } from "../src/index.js";
+import {
+  dbToLinearGain,
+  generateCalibrationTone,
+  loadOhfdWasm,
+  modulateOhfdAudio,
+} from "../public/tx/ohfd-audio.js";
+import {
+  StreamingResampler48k,
+  classifyAckForStation,
+  loadOhfdDecoderWasm,
+  makeDecodeDeduper,
+  measureAudioLevel,
+  normalizeTargetMatchCall,
+} from "../public/tx/ohfd-rx.js";
 
 /**
  * Minimal Cloudflare D1-compatible adapter backed by in-memory SQLite (node:sqlite).
@@ -2187,4 +2201,226 @@ test("Dual-stack IPv6 /64 normalization, dual-family hashes, and cryptographic s
   assert.equal(mock.posts.length, 3, "valid spot token must pass Gate 2 from any IP");
   const statsStr = await (await worker.fetch(new Request("https://ohfd.org/api/v1/bridge/stats"), env)).text();
   assert.doesNotMatch(statsStr, /dual-stack-secret-123/, "spot token must never leak to bridge stats");
+});
+
+test("PWA TX gain, ALC calibration tone, and RX listener helpers", () => {
+  assert.ok(Math.abs(dbToLinearGain(0) - 0.95) < 1e-6);
+  assert.ok(Math.abs(dbToLinearGain(-6) - Math.pow(10, -6 / 20)) < 1e-6);
+  assert.ok(Math.abs(dbToLinearGain(-12) - Math.pow(10, -12 / 20)) < 1e-6);
+  assert.ok(dbToLinearGain(-24) < dbToLinearGain(-12));
+  // M3 regression: empty string / null must default to -12 dB, NOT 0 dB full scale
+  assert.ok(Math.abs(dbToLinearGain("") - dbToLinearGain(-12)) < 1e-6);
+  assert.ok(Math.abs(dbToLinearGain(null) - dbToLinearGain(-12)) < 1e-6);
+  assert.ok(Math.abs(dbToLinearGain(undefined) - dbToLinearGain(-12)) < 1e-6);
+
+  const tone = generateCalibrationTone(2575, 2.0, 48000, 0.5);
+  assert.equal(tone.length, 96000);
+  assert.ok(Math.abs(tone[0]) < 1e-6, "start of ALC tone must be zero-tapered");
+  assert.ok(Math.abs(tone[tone.length - 1]) < 1e-6, "end of ALC tone must be zero-tapered");
+  const mid = measureAudioLevel(tone.subarray(24000, 72000));
+  assert.ok(mid.peakDb > -6.5 && mid.peakDb < -5.5, `expected ~-6 dBFS peak, got ${mid.peakDb}`);
+  assert.equal(mid.clipping, false);
+
+  const hot = new Float32Array([0.95, -0.96, 0.5, -0.4]);
+  assert.equal(measureAudioLevel(hot).clipping, true);
+  // M2 regression: NaN / Infinity samples must never poison measureAudioLevel
+  const dirty = new Float32Array([NaN, Infinity, -Infinity, 0.25, -0.25]);
+  const dirtyLvl = measureAudioLevel(dirty);
+  assert.ok(Number.isFinite(dirtyLvl.rmsDb) && Number.isFinite(dirtyLvl.peakDb));
+  assert.equal(dirtyLvl.clipping, false);
+
+  assert.equal(normalizeTargetMatchCall("NT7S/P"), "NT7S");
+  assert.equal(normalizeTargetMatchCall("nt7s-7"), "NT7S");
+  assert.equal(normalizeTargetMatchCall("VE7/NT7S-2"), "NT7S");
+  assert.equal(normalizeTargetMatchCall("W1AW/QRP"), "W1AW");
+  // L1 regression: 3-char callsigns with CEPT prefix or portable modifiers / SSID
+  assert.equal(normalizeTargetMatchCall("HB9/K1A"), "K1A");
+  assert.equal(normalizeTargetMatchCall("VP2E/W1A"), "W1A");
+  assert.equal(normalizeTargetMatchCall("K7A/POTA"), "K7A");
+  assert.equal(normalizeTargetMatchCall("NT7S-7/P"), "NT7S");
+
+  // L3 regression: negative/invalid sample rate must safely default to 48 kHz
+  const badRs = new StreamingResampler48k(-48000);
+  assert.equal(badRs.inRate, 48000);
+  assert.equal(badRs.process(new Float32Array([0.1, NaN, 0.2])).every(Number.isFinite), true);
+
+  const fakeAck = {
+    schema: 7,
+    tier: "OHFD30",
+    full_callsign: "K7GW",
+    snr_db: -11.5,
+    audio_hz: 2575,
+    payload: { kind: "page_ack", target_call: "NT7S", reason: 4, reason_label: "SPOT_OK" },
+  };
+  const m1 = classifyAckForStation(fakeAck, "NT7S/P");
+  assert.ok(m1 && m1.kind === "ok" && m1.reasonLabel === "SPOT_OK");
+  assert.equal(classifyAckForStation(fakeAck, "W1AW"), null);
+
+  const dedupe = makeDecodeDeduper(60_000);
+  const f = { tier: "OHFD30", full_callsign: "K7GW", seq: 0, schema: 7, summary: "ACK" };
+  assert.equal(dedupe([f], 1000).length, 1);
+  assert.equal(dedupe([f], 20_000).length, 0);
+  assert.equal(dedupe([f], 70_000).length, 1);
+
+  const rs = new StreamingResampler48k(44100);
+  const in44 = new Float32Array(44100);
+  for (let i = 0; i < in44.length; i++) in44[i] = Math.sin((2 * Math.PI * 1000 * i) / 44100);
+  let outTotal = 0;
+  for (let off = 0; off < in44.length; off += 2048) {
+    outTotal += rs.process(in44.subarray(off, Math.min(off + 2048, in44.length))).length;
+  }
+  assert.ok(Math.abs(outTotal - 48000) <= 4, `expected ~48000 resampled samples, got ${outTotal}`);
+});
+
+test("WASM TX->RX end-to-end round-trip: Schema 7.0 SPOT_OK (-12 dB AWGN), 1500 Hz @ 44.1 kHz, and 2500 Hz narrow SPOT_REJECTED", async () => {
+  const encBytes = readFileSync(new URL("../public/tx/ohfd_encode.wasm", import.meta.url));
+  const decBytes = readFileSync(new URL("../public/tx/ohfd_decode.wasm", import.meta.url));
+  const enc = await loadOhfdWasm(encBytes);
+  const dec = await loadOhfdDecoderWasm(decBytes);
+
+  function pushInChunks(samples, sampleRate, chunkSize = 2048) {
+    let last = null;
+    for (let off = 0; off < samples.length; off += chunkSize) {
+      last = dec.pushAudio(samples.subarray(off, Math.min(off + chunkSize, samples.length)), sampleRate);
+    }
+    return last;
+  }
+
+  // A) Standard 2600 Hz center (2500-2700 Hz), -12 dB AWGN SNR, Schema 7.0 SPOT_OK
+  dec.init({ centerHz: 2600, tiersMask: 1, osdOrder: 2 });
+  const ackOkFrame = enc.encodeFrame({
+    tier: 0,
+    callsign: "K7GW",
+    ssid: 0,
+    grid: "CN85kc",
+    powerDbm: 37,
+    seq: 1,
+    schema: 7,
+    payload: { subId: 0, targetCall: "NT7S", reason: 4 },
+  });
+  const ackOkPcm = modulateOhfdAudio(ackOkFrame.symbols, 0, {
+    sampleRate: 48000,
+    tone0Hz: 2575,
+    amplitude: 0.35,
+    snr2500Db: -12,
+    leadSec: 0.8,
+    trailSec: 0.8,
+  });
+  const statsA = pushInChunks(ackOkPcm, 48000);
+  assert.ok(statsA.bufferedSec >= 28.0, `expected >= 28s buffered, got ${statsA.bufferedSec}`);
+
+  const spec = dec.computeSpectrum();
+  assert.equal(spec.length, 128, "spectrum should have 128 bins over 400 Hz span");
+  assert.ok(spec.every((v) => Number.isFinite(v)), "all spectrum bins must be finite dB");
+
+  const t0 = performance.now();
+  const decodedA = dec.decode();
+  const sweepMs = performance.now() - t0;
+  assert.ok(decodedA.length >= 1, `expected >= 1 decoded frame at -12 dB SNR, got ${decodedA.length}`);
+  const fA = decodedA[0];
+  assert.equal(fA.full_callsign, "K7GW");
+  assert.equal(fA.schema, 7);
+  assert.equal(fA.payload?.kind, "page_ack");
+  assert.equal(fA.payload?.target_call, "NT7S");
+  assert.equal(fA.payload?.reason, 4);
+  assert.equal(fA.payload?.reason_label, "SPOT_OK");
+  const classifiedA = classifyAckForStation(fA, "NT7S/P");
+  assert.ok(classifiedA && classifiedA.kind === "ok");
+  assert.ok(sweepMs < 10_000, `WASM decode sweep unexpectedly slow: ${sweepMs.toFixed(0)} ms`);
+
+  // B) Mid-band 1500 Hz center + 44100 Hz input sample rate (iOS/Android resampling), Schema 5 Self-Spot
+  dec.init({ centerHz: 1500, tiersMask: 1, osdOrder: 2 });
+  const spotFrame = enc.encodeFrame({
+    tier: 0,
+    callsign: "NT7S/P",
+    ssid: 0,
+    grid: "CN85kc",
+    powerDbm: 37,
+    seq: 2,
+    schema: 5,
+    payload: { freqHz: 14062300, mode: 0, activity: "US-3186" },
+  });
+  const spotPcm44k = modulateOhfdAudio(spotFrame.symbols, 0, {
+    sampleRate: 44100,
+    tone0Hz: 1475,
+    amplitude: 0.4,
+    leadSec: 0.8,
+    trailSec: 0.8,
+  });
+  pushInChunks(spotPcm44k, 44100);
+  const decodedB = dec.decode();
+  assert.ok(decodedB.length >= 1, "expected 44.1 kHz resampled 1500 Hz Schema 5 frame to decode");
+  assert.equal(decodedB[0].full_callsign, "NT7S/P");
+  assert.equal(decodedB[0].schema, 5);
+  assert.match(decodedB[0].summary, /US-3186/);
+  assert.match(decodedB[0].summary, /14\.0623/);
+
+  // C) Narrow 2500 Hz center (2400-2600 Hz preset), Schema 7.0 SPOT_REJECTED
+  dec.init({ centerHz: 2500, tiersMask: 1, osdOrder: 2 });
+  const rejFrame = enc.encodeFrame({
+    tier: 0,
+    callsign: "K7GW",
+    ssid: 0,
+    grid: "CN85kc",
+    powerDbm: 37,
+    seq: 3,
+    schema: 7,
+    payload: { subId: 0, targetCall: "NT7S", reason: 5 },
+  });
+  const rejPcm = modulateOhfdAudio(rejFrame.symbols, 0, {
+    sampleRate: 48000,
+    tone0Hz: 2475,
+    amplitude: 0.4,
+    leadSec: 0.8,
+    trailSec: 0.8,
+  });
+  pushInChunks(rejPcm, 48000);
+  // M4 regression: empty pushAudio chunk must preserve bufferedSec, not reset to 0
+  const emptyStats = dec.pushAudio(new Float32Array(0), 48000);
+  assert.ok(emptyStats.bufferedSec >= 28.0, `empty pushAudio reset bufferedSec to ${emptyStats.bufferedSec}`);
+  // M2 regression: NaN/Infinity injected into WASM decoder must never poison spectrum bins
+  dec.pushAudio(new Float32Array([NaN, Infinity, -Infinity, 0.1, -0.1, 0.0]), 48000);
+  const specAfterNan = dec.computeSpectrum();
+  assert.equal(specAfterNan.length, 128);
+  assert.ok(specAfterNan.every((v) => Number.isFinite(v)), "spectrum bins poisoned by NaN/Infinity");
+  const decodedC = dec.decode();
+  assert.ok(decodedC.length >= 1, "expected 2500 Hz narrow-window SPOT_REJECTED frame to decode");
+  const classifiedC = classifyAckForStation(decodedC[0], "NT7S");
+  assert.ok(classifiedC && classifiedC.kind === "rejected" && classifiedC.reasonLabel === "SPOT_REJECTED");
+});
+
+test("PWA offline service worker precaches RX decoder assets and Worker serves proper MIME + CSP", async () => {
+  const swText = readFileSync(new URL("../public/tx/sw.js", import.meta.url), "utf8");
+  for (const asset of ["./ohfd_decode.wasm", "./ohfd-rx.js", "./ohfd-rx-worker.js", "./ohfd-mic-worklet.js"]) {
+    assert.ok(swText.includes(asset), `sw.js must precache ${asset}`);
+  }
+  const htmlText = readFileSync(new URL("../public/tx/index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(htmlText, /JTEncode v1\.6\.0/, "stale JTEncode v1.6.0 text should be updated to v1.7.0");
+
+  const env = {
+    ...createEnv(createMockD1()),
+    ASSETS: {
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/tx/" || p === "/tx/index.html") {
+          return new Response(htmlText, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        return new Response("ok", { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+      },
+    },
+  };
+
+  const htmlResp = await worker.fetch(new Request("https://ohfd.org/tx/"), env);
+  const csp = htmlResp.headers.get("Content-Security-Policy") || "";
+  assert.match(csp, /'wasm-unsafe-eval'/);
+  assert.match(csp, /worker-src 'self'/);
+
+  const wasmResp = await worker.fetch(new Request("https://ohfd.org/tx/ohfd_decode.wasm"), env);
+  assert.equal(wasmResp.headers.get("Content-Type"), "application/wasm");
+
+  const workerResp = await worker.fetch(new Request("https://ohfd.org/tx/ohfd-rx-worker.js"), env);
+  assert.equal(workerResp.headers.get("Content-Type"), "application/javascript; charset=utf-8");
+
+  const workletResp = await worker.fetch(new Request("https://ohfd.org/tx/ohfd-mic-worklet.js"), env);
+  assert.equal(workletResp.headers.get("Content-Type"), "application/javascript; charset=utf-8");
 });

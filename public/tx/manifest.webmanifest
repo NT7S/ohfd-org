@@ -1,8 +1,8 @@
 {
   "id": "/tx/",
-  "name": "OHFD TX — Offline Audio Generator",
-  "short_name": "OHFD TX",
-  "description": "Zero-clock, 100% offline OHFD30 / OHFD60 / OHFD120 weak-signal HF audio beacon & telemetry generator (WASM).",
+  "name": "OHFD TX/RX — Offline Audio Transceiver",
+  "short_name": "OHFD TX/RX",
+  "description": "Zero-clock, 100% offline OHFD30 / OHFD60 / OHFD120 weak-signal HF audio generator, ALC calibrator, and live Spot-ACK listener (WASM).",
   "start_url": "/tx/",
   "scope": "/tx/",
   "display": "standalone",

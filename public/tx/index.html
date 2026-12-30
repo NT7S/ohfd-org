@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#0b1017" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="OHFD TX" />
-  <title>OHFD30 / OHFD60 / OHFD120 — Browser Audio Generator (WASM)</title>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <meta name="apple-mobile-web-app-title" content="OHFD TX/RX" />
+  <title>OHFD30 / OHFD60 / OHFD120 — Browser Audio Transceiver (WASM)</title>
   <link rel="icon" type="image/png" href="/favicon.png" />
   <link rel="apple-touch-icon" href="./icon-192.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
@@ -73,6 +73,14 @@
       border-color: #6b4e18;
       background: #2b200b;
       color: var(--accent-2);
+    }
+    .badge.err {
+      border-color: #7f1d1d;
+      background: #2b0b0b;
+      color: var(--err);
+    }
+    .full-span {
+      grid-column: 1 / -1;
     }
     .header-row {
       display: flex;
@@ -158,6 +166,7 @@
     }
     @media (max-width: 560px) {
       .grid, .grid-3 { grid-template-columns: minmax(0, 1fr); }
+      input, select { font-size: 16px; }
     }
     label {
       display: flex;
@@ -182,6 +191,132 @@
     input[type="checkbox"] {
       width: auto;
     }
+    input[type="range"] {
+      padding: 0.2rem 0;
+      border: none;
+      background: transparent;
+      accent-color: var(--accent);
+    }
+    .inline-check {
+      display: inline-flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.8rem;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .ack-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
+      padding: 0.85rem 1rem;
+      border-radius: 10px;
+      border: 1px solid #1e5642;
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(6, 78, 59, 0.28));
+      color: #ecfdf5;
+    }
+    .ack-banner.ack-rejected {
+      border-color: #991b1b;
+      background: linear-gradient(135deg, rgba(239, 68, 68, 0.2), rgba(127, 29, 29, 0.3));
+      color: #fef2f2;
+    }
+    .ack-banner.ack-info {
+      border-color: #1d4ed8;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.16), rgba(30, 58, 138, 0.28));
+      color: #eff6ff;
+    }
+    .ack-title {
+      font-weight: 700;
+      font-size: 0.96rem;
+      letter-spacing: 0.01em;
+    }
+    .ack-meta {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: #cbd5e1;
+      margin-top: 0.2rem;
+    }
+    .meter-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem;
+      margin-top: 0.75rem;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .meter-track {
+      flex: 1 1 180px;
+      min-width: 120px;
+      height: 10px;
+      background: #080d14;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--ok);
+      transition: width 0.1s linear, background-color 0.12s ease;
+    }
+    .meter-fill.hot { background: var(--accent-2); }
+    .meter-fill.clip { background: var(--err); }
+    #rxSpecCanvas {
+      height: 136px;
+      margin-top: 0.65rem;
+    }
+    .rx-log {
+      margin-top: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      max-height: 290px;
+      overflow-y: auto;
+    }
+    .rx-empty {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+      padding: 0.65rem 0.75rem;
+      background: #080d14;
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+    }
+    .rx-row {
+      background: #080d14;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.5rem 0.65rem;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.25rem 0.65rem;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+    .rx-row.rx-ack-ok {
+      border-color: #10b981;
+      background: rgba(16, 185, 129, 0.12);
+    }
+    .rx-row.rx-ack-rejected {
+      border-color: #ef4444;
+      background: rgba(239, 68, 68, 0.14);
+    }
+    .rx-row.rx-ack-info {
+      border-color: #38bdf8;
+      background: rgba(56, 189, 248, 0.1);
+    }
+    .rx-call { color: var(--text); font-weight: 700; }
+    .rx-snr { color: var(--ok); }
+    .rx-freq { color: var(--muted); }
+    .rx-summary { color: #dbeafe; flex: 1 1 200px; }
     input:focus, select:focus {
       outline: none;
       border-color: var(--accent);
@@ -391,18 +526,25 @@
   <header>
     <div class="header-row">
       <h1>
-        OHFD30 / OHFD60 / OHFD120 Audio Generator
-        <span class="badge">WASM &bull; 100% Client-Side</span>
+        OHFD30 / OHFD60 / OHFD120 Audio Transceiver
+        <span class="badge">WASM TX &amp; RX &bull; 100% Client-Side</span>
         <span class="badge hidden" id="pwaBadge">Offline Ready</span>
       </h1>
       <div class="pwa-actions">
         <button class="btn small primary hidden" id="btnInstallPwa" type="button">Install Offline App</button>
       </div>
     </div>
-    <p>Encode open-hf-2800 asynchronous deep-SNR 8-FSK beacons &amp; telemetry in your browser &mdash; works offline in Airplane Mode once cached, plays live USB audio, exports <code>.wav</code> for <code>ohfd-decode</code>, or copies <code>Etherkit JTEncode v1.6.0</code> Arduino code.</p>
+    <p>Encode and decode open-hf-2800 deep-SNR 8-FSK frames in your browser &mdash; works offline in Airplane Mode once cached, calibrates rig ALC, plays live USB audio, listens via mic for live OHFD frames &amp; closed-loop Schema 7.0 Spot-ACKs, exports <code>.wav</code>, or copies <code>Etherkit JTEncode v1.7.0</code> Arduino code.</p>
   </header>
 
   <main>
+    <div id="ackBanner" class="ack-banner full-span hidden" role="status" aria-live="polite">
+      <div>
+        <div id="ackBannerTitle" class="ack-title"></div>
+        <div id="ackBannerMeta" class="ack-meta"></div>
+      </div>
+      <button id="btnAckDismiss" class="btn small" type="button">Dismiss</button>
+    </div>
     <section class="card">
       <h2>1. Frame &amp; Payload</h2>
       <div class="presets">
@@ -648,12 +790,15 @@
       </div>
 
       <div class="section-sep">
-        <h2>2. Audio &amp; Channel Simulation</h2>
+        <h2>2. Audio, ALC Calibration &amp; Channel Simulation</h2>
         <div class="grid-3">
           <label>Tone-0 Audio Freq (Hz)
-            <input id="tone0Hz" type="number" min="400" max="3000" step="1" value="2575" />
+            <input id="tone0Hz" type="number" min="300" max="3500" step="1" value="2575" />
           </label>
-          <label>Sample Rate
+          <label>TX Output Gain (<span id="txGainLabel">-12 dB</span>)
+            <input id="txGainDb" type="range" min="-24" max="0" step="1" value="-12" />
+          </label>
+          <label>Sample Rate (.WAV export)
             <select id="sampleRate">
               <option value="48000" selected>48000 Hz (rig / soundcard)</option>
               <option value="12000">12000 Hz (Kiwi / skimmer)</option>
@@ -672,8 +817,12 @@
 
         <div class="actions">
           <button id="btnPlay" class="btn primary" type="button">&#9654; Play Live Audio</button>
+          <button id="btnAlcTone" class="btn" type="button">&#9834; ALC Tone (2s)</button>
           <button id="btnStop" class="btn danger hidden" type="button">&#9632; Stop</button>
           <button id="btnWav" class="btn" type="button">&#8681; Download .WAV</button>
+          <label class="inline-check" title="Pause mic capture while transmitting so your speaker does not self-decode (uncheck for desk loopback tests)">
+            <input id="muteRxOnTx" type="checkbox" checked /> Mute RX during TX
+          </label>
         </div>
         <div id="status" class="status">Loading ohfd_encode.wasm&hellip;</div>
       </div>
@@ -697,27 +846,139 @@
 
       <div class="section-sep">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <h2 style="margin:0;">4. Arduino JTEncode v1.6.0 Code</h2>
+          <h2 style="margin:0;">4. Arduino JTEncode v1.7.0 Code</h2>
           <button id="btnCopyCode" class="btn small" type="button">Copy Snippet</button>
         </div>
         <pre id="outCode"></pre>
+      </div>
+    </section>
+
+    <section class="card full-span">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.75rem;">
+        <h2 style="margin:0;">5. Live Audio Listener &amp; Spot-ACK Monitor <span class="badge" id="rxStateBadge">Idle</span></h2>
+        <span id="rxBufferLabel" style="font-family:var(--mono);font-size:0.78rem;color:var(--muted);">Buffer: 0.0 s / 28 s</span>
+      </div>
+
+      <div class="grid-3">
+        <label>RX Audio Window Preset
+          <select id="rxPreset">
+            <option value="2600" selected>2600 Hz &mdash; Standard OHFD (2500&ndash;2700 Hz)</option>
+            <option value="2500">2500 Hz &mdash; Narrow Filter (2400&ndash;2600 Hz)</option>
+            <option value="1500">1500 Hz &mdash; Mid-Band (1400&ndash;1600 Hz)</option>
+            <option value="custom">Custom Audio Center (300&ndash;3500 Hz)</option>
+          </select>
+        </label>
+        <label>RX Center Freq (Hz, &plusmn;100 Hz window)
+          <input id="rxCenterHz" type="number" min="300" max="3500" step="10" value="2600" />
+        </label>
+        <label>Decode Tiers
+          <select id="rxTiersMask">
+            <option value="1" selected>OHFD30 only (Fastest &mdash; Self-Spots &amp; ACKs)</option>
+            <option value="3">OHFD30 + OHFD60</option>
+            <option value="7">All Tiers (OHFD30 + OHFD60 + OHFD120)</option>
+          </select>
+        </label>
+        <label>Watch Callsign (for Schema 7.0 ACKs)
+          <input id="rxWatchCall" type="text" maxlength="12" value="" placeholder="Auto from TX callsign" />
+        </label>
+        <label style="justify-content:flex-end;">
+          <span class="inline-check" style="padding:0.35rem 0;">
+            <input id="rxAckChime" type="checkbox" checked /> Play chime on Spot-ACK
+          </span>
+        </label>
+        <label style="justify-content:flex-end;">
+          <span id="rxWindowHint" style="font-family:var(--mono);font-size:0.76rem;color:var(--muted);">Capturing 2500&ndash;2700 Hz (&plusmn;110 Hz)</span>
+        </label>
+      </div>
+
+      <div class="actions">
+        <button id="btnRxStart" class="btn primary" type="button">&#127908; Start Listening</button>
+        <button id="btnRxStop" class="btn danger hidden" type="button">&#9632; Stop Listening</button>
+        <button id="btnRxDecodeNow" class="btn small" type="button">Decode Now</button>
+        <button id="btnRxClear" class="btn small" type="button">Clear Log</button>
+      </div>
+
+      <div class="meter-row">
+        <span>Mic Level:</span>
+        <div class="meter-track"><div id="rxMeterFill" class="meter-fill"></div></div>
+        <span id="rxMeterText">&mdash; dBFS</span>
+        <span id="rxClipBadge" class="badge err hidden">CLIP! Lower RX volume</span>
+      </div>
+
+      <canvas id="rxSpecCanvas" width="640" height="136"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background:rgba(56,189,248,0.45)"></i>Active &plusmn;100 Hz Decode Window</span>
+        <span><i class="dot" style="background:#38bdf8"></i>Live Audio Spectrum (400 Hz span)</span>
+        <span id="rxSweepMeta"></span>
+      </div>
+
+      <div id="rxStatus" class="status">Idle &mdash; tap Start Listening to decode live OHFD audio &amp; closed-loop Schema 7.0 Spot-ACKs via microphone or USB audio.</div>
+
+      <div id="rxLog" class="rx-log">
+        <div class="rx-empty">No frames decoded yet. Hold your phone near the rig speaker (or plug in Digirig / USB audio) &mdash; first decode sweep runs after 28 seconds of audio.</div>
       </div>
     </section>
   </main>
 
   <script type="module">
     import {
-      OHFD_TIERS, loadOhfdWasm, modulateOhfdAudio, encodeWav16, generateArduinoSnippet, buildSchema7ControlPayload
+      OHFD_TIERS,
+      loadOhfdWasm,
+      modulateOhfdAudio,
+      encodeWav16,
+      generateArduinoSnippet,
+      buildSchema7ControlPayload,
+      dbToLinearGain,
+      generateCalibrationTone,
     } from "./ohfd-audio.js";
+    import { normalizeTargetMatchCall } from "./ohfd-rx.js";
 
     const $ = (id) => document.getElementById(id);
     let ohfd = null;
     let lastEncoded = null;
     let audioCtx = null;
+    let txGainNode = null;
     let activeSrc = null;
+    let activeKind = ""; // "tx" | "alc"
+    let txPlayGen = 0;
     let playStartCtxTime = 0;
     let playDurationSec = 0;
     let rafId = 0;
+
+    function getTxGainDb() {
+      const n = Number($("txGainDb").value);
+      return Number.isFinite(n) ? Math.max(-24, Math.min(0, n)) : -12;
+    }
+
+    function updateTxGainDisplay() {
+      const db = getTxGainDb();
+      const pct = Math.round(dbToLinearGain(db) * 100);
+      $("txGainLabel").textContent = `${db} dB (${pct}%)`;
+      if (txGainNode && audioCtx) {
+        const g = dbToLinearGain(db);
+        const now = audioCtx.currentTime;
+        try {
+          txGainNode.gain.cancelScheduledValues(now);
+          txGainNode.gain.setTargetAtTime(g, now, 0.015);
+        } catch {
+          txGainNode.gain.value = g;
+        }
+      }
+    }
+
+    function ensureTxAudioContext() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) throw new Error("WebAudio API not available in this browser");
+      if (!audioCtx) {
+        audioCtx = new AudioCtx();
+      }
+      if (!txGainNode) {
+        txGainNode = audioCtx.createGain();
+        txGainNode.gain.value = dbToLinearGain(getTxGainDb());
+        txGainNode.connect(audioCtx.destination);
+      }
+      return audioCtx;
+    }
 
     function getParams() {
       const schema = Number($("schema").value);
@@ -877,30 +1138,44 @@
       $("pane-" + s).classList.remove("hidden");
     }
 
+    function notifyWorkerTxActive(active) {
+      if (rxActive && rxWorker) {
+        rxWorker.postMessage({ type: "txActive", active: Boolean(active) && $("muteRxOnTx").checked });
+      }
+    }
+
     function stopAudio() {
+      txPlayGen++;
       if (activeSrc) {
         try { activeSrc.stop(); } catch {}
+        try { activeSrc.disconnect(); } catch {}
         activeSrc = null;
       }
+      activeKind = "";
+      notifyWorkerTxActive(false);
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
       $("btnStop").classList.add("hidden");
       $("btnPlay").classList.remove("hidden");
+      $("btnAlcTone").disabled = false;
       $("playProgress").textContent = "";
       if (lastEncoded) drawSymbols(lastEncoded.symbols);
     }
 
-    function buildAudio(fsOverride = null) {
+    function buildAudio(fsOverride = null, amplitudeOverride = null) {
       refreshEncode();
       if (!lastEncoded) return null;
       const fs = fsOverride ?? Number($("sampleRate").value);
+      const tone0Hz = Math.max(300, Math.min(3500, Number($("tone0Hz").value) || 2575));
+      const amplitude = amplitudeOverride ?? 1.0;
       return {
         fs,
         samples: modulateOhfdAudio(lastEncoded.symbols, lastEncoded.tierInfo.id, {
           sampleRate: fs,
-          tone0Hz: Number($("tone0Hz").value),
+          tone0Hz,
+          amplitude,
           driftHzPerMin: Number($("drift").value),
           snr2500Db: $("snrDb").value === "" ? null : Number($("snrDb").value),
         }),
@@ -909,37 +1184,43 @@
 
     $("btnPlay").addEventListener("click", async () => {
       stopAudio();
+      const gen = txPlayGen;
       try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) throw new Error("WebAudio API not available in this browser");
-        if (!audioCtx) audioCtx = new AudioCtx();
-        if (audioCtx.state === "suspended") await audioCtx.resume();
-        const built = buildAudio(audioCtx.sampleRate);
+        const ctx = ensureTxAudioContext();
+        if (ctx.state === "suspended") await ctx.resume();
+        if (gen !== txPlayGen) return;
+        const built = buildAudio(ctx.sampleRate, 1.0);
         if (!built || !lastEncoded) return;
 
         // Snapshot encoded frame so live form edits never affect active playback or tick().
         const playing = lastEncoded;
-        const buf = audioCtx.createBuffer(1, built.samples.length, built.fs);
+        const buf = ctx.createBuffer(1, built.samples.length, built.fs);
         buf.getChannelData(0).set(built.samples);
-        const src = audioCtx.createBufferSource();
+        const src = ctx.createBufferSource();
         src.buffer = buf;
-        src.connect(audioCtx.destination);
+        const now = ctx.currentTime;
+        txGainNode.gain.cancelScheduledValues(now);
+        txGainNode.gain.setValueAtTime(dbToLinearGain(getTxGainDb()), now);
+        src.connect(txGainNode);
         src.onended = () => {
           if (activeSrc === src) stopAudio();
         };
 
         activeSrc = src;
-        playStartCtxTime = audioCtx.currentTime;
+        activeKind = "tx";
+        notifyWorkerTxActive(true);
+        playStartCtxTime = now;
         playDurationSec = built.samples.length / built.fs;
         src.start();
 
         $("btnPlay").classList.add("hidden");
         $("btnStop").classList.remove("hidden");
-        setStatus(`Transmitting ${playing.tierInfo.name} (${playDurationSec.toFixed(1)} s @ ${built.fs} Hz)...`, "ok");
+        $("btnAlcTone").disabled = true;
+        setStatus(`Transmitting ${playing.tierInfo.name} (${playDurationSec.toFixed(1)} s @ ${built.fs} Hz, ${getTxGainDb()} dB)...`, "ok");
 
         const tick = () => {
           if (activeSrc !== src) return;
-          const elapsed = audioCtx.currentTime - playStartCtxTime;
+          const elapsed = ctx.currentTime - playStartCtxTime;
           const frac = Math.min(1, Math.max(0, (elapsed - 0.5) / playing.tierInfo.durationSec));
           $("playProgress").textContent = `${elapsed.toFixed(1)}s / ${playDurationSec.toFixed(1)}s`;
           drawSymbols(playing.symbols, frac);
@@ -947,8 +1228,49 @@
         };
         rafId = requestAnimationFrame(tick);
       } catch (err) {
-        stopAudio();
-        setStatus(`Audio playback failed: ${err.message}`, "err");
+        if (gen === txPlayGen) {
+          stopAudio();
+          setStatus(`Audio playback failed: ${err.message}`, "err");
+        }
+      }
+    });
+
+    $("btnAlcTone").addEventListener("click", async () => {
+      stopAudio();
+      const gen = txPlayGen;
+      try {
+        const ctx = ensureTxAudioContext();
+        if (ctx.state === "suspended") await ctx.resume();
+        if (gen !== txPlayGen) return;
+        const freqHz = Math.max(300, Math.min(3500, Number($("tone0Hz").value) || 2575));
+        const tone = generateCalibrationTone(freqHz, 2.0, ctx.sampleRate, 1.0);
+        const buf = ctx.createBuffer(1, tone.length, ctx.sampleRate);
+        buf.getChannelData(0).set(tone);
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        const now = ctx.currentTime;
+        txGainNode.gain.cancelScheduledValues(now);
+        txGainNode.gain.setValueAtTime(dbToLinearGain(getTxGainDb()), now);
+        src.connect(txGainNode);
+        src.onended = () => {
+          if (activeSrc === src) {
+            stopAudio();
+            setStatus(`ALC tone complete (${freqHz} Hz @ ${getTxGainDb()} dB). Adjust TX Output Gain until rig ALC stays near zero.`, "ok");
+          }
+        };
+        activeSrc = src;
+        activeKind = "alc";
+        notifyWorkerTxActive(true);
+        src.start();
+        $("btnPlay").classList.add("hidden");
+        $("btnStop").classList.remove("hidden");
+        $("btnAlcTone").disabled = true;
+        setStatus(`Playing 2.0 s ALC calibration tone @ ${freqHz} Hz (${getTxGainDb()} dB) — drag Gain slider live...`, "ok");
+      } catch (err) {
+        if (gen === txPlayGen) {
+          stopAudio();
+          setStatus(`ALC tone failed: ${err.message}`, "err");
+        }
       }
     });
 
@@ -958,9 +1280,14 @@
     });
 
     $("btnWav").addEventListener("click", () => {
-      const built = buildAudio();
+      const built = buildAudio(null, 1.0);
       if (!built) return;
-      const wavBuf = encodeWav16(built.samples, built.fs);
+      const gainLin = dbToLinearGain(getTxGainDb());
+      const scaled = new Float32Array(built.samples.length);
+      for (let i = 0; i < built.samples.length; i++) {
+        scaled[i] = built.samples[i] * gainLin;
+      }
+      const wavBuf = encodeWav16(scaled, built.fs);
       const blob = new Blob([wavBuf], { type: "audio/wav" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1044,13 +1371,17 @@
       btn.addEventListener("click", () => {
         PRESETS[btn.dataset.preset]();
         refreshEncode();
+        if (rxActive && rxWorker) {
+          rxWorker.postMessage({ type: "setMyCall", myCall: getRxWatchCall() });
+        }
       });
     });
 
     // Remember basic station identity locally so opening the offline PWA in the field
     // already has your callsign, grid, power, and tier ready to transmit.
     const PREFS_KEY = "ohfd_tx_prefs_v1";
-    const PREF_IDS = ["tier", "callsign", "ssid", "grid", "powerDbm", "tone0Hz"];
+    const PREF_IDS = ["tier", "callsign", "ssid", "grid", "powerDbm", "tone0Hz", "txGainDb", "rxCenterHz", "rxTiersMask", "rxWatchCall"];
+    const PREF_CHECKS = ["muteRxOnTx", "rxAckChime"];
     function loadStationPrefs() {
       try {
         const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "null");
@@ -1058,6 +1389,11 @@
         for (const id of PREF_IDS) {
           if (typeof saved[id] === "string" && $(id)) {
             $(id).value = saved[id];
+          }
+        }
+        for (const id of PREF_CHECKS) {
+          if (typeof saved[id] === "boolean" && $(id)) {
+            $(id).checked = saved[id];
           }
         }
       } catch {}
@@ -1068,10 +1404,682 @@
         for (const id of PREF_IDS) {
           if ($(id)) out[id] = $(id).value;
         }
+        for (const id of PREF_CHECKS) {
+          if ($(id)) out[id] = Boolean($(id).checked);
+        }
         localStorage.setItem(PREFS_KEY, JSON.stringify(out));
       } catch {}
     }
     loadStationPrefs();
+    updateTxGainDisplay();
+
+    // =========================================================================
+    // Live OHFD Audio Listener & Closed-Loop Schema 7.0 Spot-ACK Monitor
+    // =========================================================================
+    let rxWorker = null;
+    let rxAudioCtx = null;
+    let rxStream = null;
+    let rxSourceNode = null;
+    let rxCaptureNode = null;
+    let rxMuteSink = null;
+    let rxActive = false;
+    let rxStarting = false;
+    let rxStartGen = 0;
+    let rxAbortReady = null;
+    let rxLastSpectrum = null;
+    let rxFrames = [];
+    const RX_MAX_LOG = 50;
+
+    function getRxBufferMeta() {
+      const mask = Number($("rxTiersMask").value) || 1;
+      if (mask & 4) return { ringSec: 122, firstSec: 28, fullSec: 110 };
+      if (mask & 2) return { ringSec: 66, firstSec: 28, fullSec: 55 };
+      return { ringSec: 38, firstSec: 28, fullSec: 28 };
+    }
+
+    function formatRxBufferLabel(sec) {
+      const m = getRxBufferMeta();
+      const s = Number.isFinite(sec) ? sec.toFixed(1) : "0.0";
+      return m.fullSec > m.firstSec
+        ? `Buffer: ${s} s / ${m.ringSec} s (30s @ ${m.firstSec}s, full @ ${m.fullSec}s)`
+        : `Buffer: ${s} s / ${m.ringSec} s (decode @ ${m.firstSec}s)`;
+    }
+
+    function getRxCenterHz() {
+      const v = Number($("rxCenterHz").value);
+      return Number.isFinite(v) ? Math.max(300, Math.min(3500, Math.round(v))) : 2600;
+    }
+
+    function getRxWatchCall() {
+      const explicit = $("rxWatchCall").value.trim();
+      return normalizeTargetMatchCall(explicit || $("callsign").value);
+    }
+
+    function syncRxPresetFromInput() {
+      const c = getRxCenterHz();
+      const sel = $("rxPreset");
+      if (c === 2600 || c === 2500 || c === 1500) {
+        sel.value = String(c);
+      } else {
+        sel.value = "custom";
+      }
+      const lo = Math.max(0, c - 100);
+      const hi = c + 100;
+      $("rxWindowHint").textContent = `Capturing ${lo}–${hi} Hz (±110 Hz)`;
+    }
+
+    function setRxStatus(msg, cls = "") {
+      const el = $("rxStatus");
+      el.textContent = msg;
+      el.className = "status " + cls;
+    }
+
+    function setRxBadge(text, cls = "") {
+      const el = $("rxStateBadge");
+      el.textContent = text;
+      el.className = cls ? `badge ${cls}` : "badge";
+    }
+
+    function drawRxSpectrum(bins, centerHz) {
+      rxLastSpectrum = bins;
+      const canvas = $("rxSpecCanvas");
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cssW = Math.max(240, Math.round(canvas.clientWidth || 640));
+      const cssH = Math.max(100, Math.round(canvas.clientHeight || 136));
+      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const w = cssW;
+      const h = cssH;
+      ctx.clearRect(0, 0, w, h);
+
+      // Highlight active +/-100 Hz decode passband (middle 50% of 400 Hz span)
+      ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+      ctx.fillRect(w * 0.25, 0, w * 0.5, h - 18);
+
+      // Grid lines (-200, -100, 0, +100, +200 Hz)
+      ctx.strokeStyle = "#1c2838";
+      ctx.lineWidth = 1;
+      for (let i = 1; i <= 3; i++) {
+        const x = (w * i) / 4;
+        ctx.beginPath();
+        ctx.setLineDash(i === 2 ? [4, 4] : []);
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h - 18);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      // Frequency labels
+      ctx.fillStyle = "#8ea1b8";
+      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const ticks = [
+        { x: 4, align: "left", lbl: `${Math.max(0, centerHz - 200)}` },
+        { x: w * 0.25, align: "center", lbl: `${Math.max(0, centerHz - 100)}` },
+        { x: w * 0.5, align: "center", lbl: `${centerHz} Hz` },
+        { x: w * 0.75, align: "center", lbl: `${centerHz + 100}` },
+        { x: w - 4, align: "right", lbl: `${centerHz + 200}` },
+      ];
+      for (const t of ticks) {
+        ctx.textAlign = t.align;
+        ctx.fillText(t.lbl, t.x, h - 4);
+      }
+
+      if (!bins || bins.length === 0) return;
+
+      // Auto-range noise floor so both quiet desk mics and loud USB rigs plot crisply
+      let minDb = 0;
+      let maxDb = -120;
+      for (let i = 0; i < bins.length; i++) {
+        const v = Number.isFinite(bins[i]) ? bins[i] : -100;
+        if (v < minDb) minDb = v;
+        if (v > maxDb) maxDb = v;
+      }
+      const floorDb = Math.max(-105, Math.min(minDb, maxDb - 45));
+      const ceilDb = Math.max(floorDb + 35, maxDb + 4);
+      const spanDb = ceilDb - floorDb;
+      const plotH = h - 22;
+
+      ctx.beginPath();
+      for (let i = 0; i < bins.length; i++) {
+        const v = Number.isFinite(bins[i]) ? bins[i] : -100;
+        const x = (i / (bins.length - 1)) * w;
+        const norm = Math.max(0, Math.min(1, (v - floorDb) / spanDb));
+        const y = plotH - norm * (plotH - 6);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.lineTo(w, plotH);
+      ctx.lineTo(0, plotH);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+      ctx.fill();
+    }
+
+    function updateRxMeter(rmsDb, peakDb, clipping) {
+      const r = Number.isFinite(rmsDb) ? rmsDb : -100;
+      const p = Number.isFinite(peakDb) ? peakDb : -100;
+      const pct = Math.max(0, Math.min(100, ((r + 60) / 60) * 100));
+      const fill = $("rxMeterFill");
+      fill.style.width = `${pct.toFixed(0)}%`;
+      fill.className = clipping ? "meter-fill clip" : (p > -6 ? "meter-fill hot" : "meter-fill");
+      $("rxMeterText").textContent = `${r.toFixed(1)} dBFS (pk ${p.toFixed(1)})`;
+      $("rxClipBadge").classList.toggle("hidden", !clipping);
+    }
+
+    function playAckChime(kind) {
+      if (!$("rxAckChime").checked || activeSrc) return;
+      try {
+        const ctx = ensureTxAudioContext();
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
+        const now = ctx.currentTime;
+        const notes = kind === "rejected" ? [440, 330] : [880, 1318.5];
+        notes.forEach((freq, idx) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+          gain.gain.setValueAtTime(0.0001, now + idx * 0.16);
+          gain.gain.linearRampToValueAtTime(0.14, now + idx * 0.16 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.16 + 0.15);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + idx * 0.16);
+          osc.stop(now + idx * 0.16 + 0.16);
+        });
+      } catch {}
+    }
+
+    function showAckBanner(ack) {
+      const banner = $("ackBanner");
+      const title = $("ackBannerTitle");
+      const meta = $("ackBannerMeta");
+      banner.className = `ack-banner full-span ${ack.kind === "rejected" ? "ack-rejected" : ack.kind === "ok" ? "ack-ok" : "ack-info"}`;
+      const icon = ack.kind === "rejected" ? "✖" : ack.kind === "ok" ? "✓" : "★";
+      const verb =
+        ack.reasonLabel === "SPOT_OK"
+          ? "SPOT CONFIRMED ON NETWORK"
+          : ack.reasonLabel === "SPOT_REJECTED"
+          ? "SPOT REJECTED BY GATEWAY"
+          : ack.reasonLabel === "CHECKIN_OK"
+          ? "CHECK-IN CONFIRMED"
+          : ack.reasonLabel === "EMCOMM_ACK"
+          ? "EMCOMM SITREP ACKNOWLEDGED"
+          : `PAGE / CONTROL: ${ack.reasonLabel}`;
+      title.textContent = `${icon} ${verb} for ${ack.targetCall}`;
+      const utc = new Date().toISOString().slice(11, 19) + "Z";
+      const snrStr = `${ack.snrDb >= 0 ? "+" : ""}${Number(ack.snrDb).toFixed(1)} dB`;
+      meta.textContent = `Confirmed by gateway ${ack.fromCall} via ${ack.tier} (${snrStr} @ ${Math.round(ack.audioHz)} Hz) at ${utc}`;
+      banner.classList.remove("hidden");
+      playAckChime(ack.kind);
+    }
+
+    function renderRxLog() {
+      const list = $("rxLog");
+      if (rxFrames.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "rx-empty";
+        empty.textContent = "No frames decoded yet. Hold your phone near the rig speaker (or plug in Digirig / USB audio) — first decode sweep runs after 28 seconds of audio.";
+        list.replaceChildren(empty);
+        return;
+      }
+      const nodes = rxFrames.map((item) => {
+        const row = document.createElement("div");
+        row.className = item.ack ? `rx-row rx-ack-${item.ack.kind}` : "rx-row";
+
+        const ts = document.createElement("span");
+        ts.className = "rx-freq";
+        ts.textContent = item.utc;
+
+        const tier = document.createElement("span");
+        tier.className = "badge";
+        tier.style.marginLeft = "0";
+        tier.textContent = String(item.frame.tier || "OHFD");
+
+        const call = document.createElement("span");
+        call.className = "rx-call";
+        call.textContent = String(item.frame.full_callsign || item.frame.callsign || "?");
+
+        const snr = document.createElement("span");
+        snr.className = "rx-snr";
+        const snrNum = Number(item.frame.snr_db);
+        snr.textContent = Number.isFinite(snrNum) ? `${snrNum >= 0 ? "+" : ""}${snrNum.toFixed(1)} dB` : "? dB";
+
+        const freq = document.createElement("span");
+        freq.className = "rx-freq";
+        const hzNum = Number(item.frame.audio_hz);
+        freq.textContent = Number.isFinite(hzNum) ? `${Math.round(hzNum)} Hz` : "";
+
+        const sum = document.createElement("span");
+        sum.className = "rx-summary";
+        const gridTxt = item.frame.grid ? `[${item.frame.grid}] ` : "";
+        sum.textContent = `${gridTxt}${String(item.frame.summary || "")}`;
+
+        row.append(ts, tier, call, snr, freq, sum);
+        return row;
+      });
+      list.replaceChildren(...nodes);
+    }
+
+    function sendRxReconfig() {
+      $("rxBufferLabel").textContent = formatRxBufferLabel(0);
+      if (!rxActive || !rxWorker) return;
+      const centerHz = getRxCenterHz();
+      const tiersMask = Number($("rxTiersMask").value) || 1;
+      rxWorker.postMessage({ type: "reconfig", centerHz, tiersMask, osdOrder: 2 });
+      drawRxSpectrum(null, centerHz);
+      setRxStatus(`Re-tuned listener to ${centerHz} Hz (±100 Hz window). Refilling buffer...`, "ok");
+    }
+
+    function withTimeout(promise, ms, msg) {
+      let timer = null;
+      return Promise.race([
+        promise.finally(() => { if (timer !== null) clearTimeout(timer); }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(msg)), ms);
+        }),
+      ]);
+    }
+
+    function stopRxListener(quiet = false) {
+      rxStartGen++;
+      rxActive = false;
+      rxStarting = false;
+      if (rxAbortReady) {
+        const abort = rxAbortReady;
+        rxAbortReady = null;
+        try { abort(); } catch {}
+      }
+      if (rxCaptureNode) {
+        try { rxCaptureNode.disconnect(); } catch {}
+        if (rxCaptureNode.port) rxCaptureNode.port.onmessage = null;
+        if ("onaudioprocess" in rxCaptureNode) rxCaptureNode.onaudioprocess = null;
+        rxCaptureNode = null;
+      }
+      if (rxMuteSink) {
+        try { rxMuteSink.disconnect(); } catch {}
+        rxMuteSink = null;
+      }
+      if (rxSourceNode) {
+        try { rxSourceNode.disconnect(); } catch {}
+        rxSourceNode = null;
+      }
+      if (rxStream) {
+        rxStream.getTracks().forEach((t) => {
+          t.onended = null;
+          try { t.stop(); } catch {}
+        });
+        rxStream = null;
+      }
+      if (rxAudioCtx) {
+        rxAudioCtx.onstatechange = null;
+        try { rxAudioCtx.close(); } catch {}
+        rxAudioCtx = null;
+      }
+      if (rxWorker) {
+        try { rxWorker.postMessage({ type: "stop" }); } catch {}
+        try { rxWorker.terminate(); } catch {}
+        rxWorker = null;
+      }
+      $("btnRxStart").classList.remove("hidden");
+      $("btnRxStop").classList.add("hidden");
+      $("rxClipBadge").classList.add("hidden");
+      $("rxMeterFill").style.width = "0%";
+      $("rxMeterText").textContent = "— dBFS";
+      $("rxBufferLabel").textContent = formatRxBufferLabel(0);
+      setRxBadge("Idle");
+      if (!quiet) {
+        setRxStatus("Listener stopped.", "");
+      }
+    }
+
+    async function startRxListener() {
+      if (rxActive || rxStarting) return;
+      const gen = ++rxStartGen;
+      rxStarting = true;
+      setRxBadge("Starting...", "warn");
+      setRxStatus("Requesting microphone access and loading ohfd_decode.wasm...", "");
+
+      let localCtx = null;
+      let localStream = null;
+      let localWorker = null;
+      const cleanupLocals = () => {
+        if (localStream) {
+          localStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+          localStream = null;
+        }
+        if (localCtx) {
+          try { localCtx.close(); } catch {}
+          localCtx = null;
+        }
+        if (localWorker) {
+          try { localWorker.terminate(); } catch {}
+          localWorker = null;
+        }
+      };
+
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("Microphone capture requires HTTPS (or localhost) in a modern browser.");
+        }
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) throw new Error("WebAudio API not available in this browser.");
+
+        // H1: Create & unlock AudioContext(s) synchronously inside the user click gesture
+        // BEFORE awaiting getUserMedia(), so iOS Safari does not leave AudioContext suspended
+        // and Spot-ACK chimes are already unlocked.
+        try {
+          const chimeCtx = ensureTxAudioContext();
+          if (chimeCtx.state === "suspended") chimeCtx.resume().catch(() => {});
+        } catch {}
+
+        try {
+          localCtx = new AudioCtx({ sampleRate: 48000 });
+        } catch {
+          localCtx = new AudioCtx();
+        }
+        if (localCtx.state === "suspended") {
+          localCtx.resume().catch(() => {});
+        }
+
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          });
+        } catch {
+          localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
+        if (gen !== rxStartGen) {
+          cleanupLocals();
+          return;
+        }
+
+        if (localCtx.state === "suspended") {
+          await withTimeout(
+            localCtx.resume(),
+            3000,
+            "AudioContext stayed suspended (tap Start Listening again if your browser paused audio)"
+          );
+        }
+        if (gen !== rxStartGen) {
+          cleanupLocals();
+          return;
+        }
+
+        const inRate = localCtx.sampleRate;
+        localWorker = new Worker("./ohfd-rx-worker.js", { type: "module" });
+
+        await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            rxAbortReady = null;
+            reject(new Error("Timed out loading ohfd_decode.wasm"));
+          }, 15000);
+          rxAbortReady = () => {
+            clearTimeout(timeout);
+            reject(new Error("Listener cancelled"));
+          };
+          localWorker.onerror = (e) => {
+            clearTimeout(timeout);
+            rxAbortReady = null;
+            reject(new Error(e.message || "RX Worker failed to start"));
+          };
+          localWorker.onmessage = (ev) => {
+            const msg = ev.data || {};
+            if (msg.type === "ready") {
+              clearTimeout(timeout);
+              rxAbortReady = null;
+              resolve();
+              return;
+            }
+            if (msg.type === "error") {
+              clearTimeout(timeout);
+              rxAbortReady = null;
+              reject(new Error(msg.message || "Decoder initialization failed"));
+            }
+          };
+          localWorker.postMessage({
+            type: "load",
+            wasmUrl: "./ohfd_decode.wasm",
+            centerHz: getRxCenterHz(),
+            tiersMask: Number($("rxTiersMask").value) || 1,
+            osdOrder: 2,
+            myCall: getRxWatchCall(),
+            sweepIntervalMs: 4000,
+          });
+        });
+
+        if (gen !== rxStartGen) {
+          cleanupLocals();
+          return;
+        }
+
+        // Load AudioWorklet before committing globals so cancellation stays atomic
+        let workletReady = false;
+        if (localCtx.audioWorklet && typeof AudioWorkletNode === "function") {
+          try {
+            await localCtx.audioWorklet.addModule("./ohfd-mic-worklet.js");
+            workletReady = true;
+          } catch {
+            workletReady = false;
+          }
+        }
+        if (gen !== rxStartGen) {
+          cleanupLocals();
+          return;
+        }
+
+        rxAudioCtx = localCtx;
+        rxStream = localStream;
+        rxWorker = localWorker;
+        localCtx = null;
+        localStream = null;
+        localWorker = null;
+
+        // M5: Detect unplugged USB audio / Bluetooth disconnect or iOS audio interruption
+        for (const track of rxStream.getAudioTracks()) {
+          track.onended = () => {
+            if (!rxActive) return;
+            stopRxListener(true);
+            setRxBadge("Disconnected", "warn");
+            setRxStatus("Audio input disconnected (mic/USB unplugged). Tap Start Listening to reconnect.", "err");
+          };
+        }
+        rxAudioCtx.onstatechange = () => {
+          if (!rxActive || !rxAudioCtx) return;
+          if (rxAudioCtx.state === "running") {
+            setRxBadge("Listening", "ok");
+          } else if (rxAudioCtx.state === "suspended" || rxAudioCtx.state === "interrupted") {
+            setRxBadge("Paused", "warn");
+            setRxStatus("Audio input paused by OS (phone call or background). Return to foreground or restart listener.", "");
+          }
+        };
+
+        rxWorker.onerror = (e) => {
+          setRxStatus(`RX worker error: ${e.message || "unexpected error"}`, "err");
+        };
+        rxWorker.onmessage = (ev) => {
+          const msg = ev.data || {};
+          if (msg.type === "meter") {
+            const c = getRxCenterHz();
+            $("rxBufferLabel").textContent = formatRxBufferLabel(msg.bufferedSec);
+            updateRxMeter(msg.rmsDb, msg.peakDb, msg.clipping);
+            drawRxSpectrum(msg.spectrum, c);
+            return;
+          }
+          if (msg.type === "sweep") {
+            if (msg.skippedReason === "buffering") {
+              setRxStatus(`Still buffering (${msg.bufferedSec.toFixed(1)} s / 28 s) — wait a few more seconds before decoding.`, "");
+              return;
+            }
+            $("rxSweepMeta").textContent = `Last sweep: ${msg.sweepMs} ms`;
+            if (Array.isArray(msg.frames) && msg.frames.length > 0) {
+              const utc = new Date().toISOString().slice(11, 19) + "Z";
+              const ackByFrameKey = new Map();
+              for (const a of msg.ackAlerts || []) {
+                ackByFrameKey.set(`${a.fromCall}|${a.targetCall}|${a.reason}`, a);
+              }
+              for (const frame of msg.frames) {
+                const ack =
+                  frame.schema === 7 && frame.payload?.kind === "page_ack"
+                    ? ackByFrameKey.get(`${frame.full_callsign || frame.callsign}|${frame.payload.target_call}|${frame.payload.reason}`) || null
+                    : null;
+                rxFrames.unshift({ utc, frame, ack });
+              }
+              if (rxFrames.length > RX_MAX_LOG) rxFrames.length = RX_MAX_LOG;
+              renderRxLog();
+              for (const ack of msg.ackAlerts || []) {
+                showAckBanner(ack);
+              }
+              setRxStatus(`Decoded ${msg.frames.length} new frame(s) in ${msg.sweepMs} ms.`, "ok");
+            }
+            return;
+          }
+          if (msg.type === "error") {
+            setRxStatus(msg.message || "RX error", "err");
+          }
+        };
+
+        rxSourceNode = rxAudioCtx.createMediaStreamSource(rxStream);
+        rxMuteSink = rxAudioCtx.createGain();
+        rxMuteSink.gain.value = 0;
+        rxMuteSink.connect(rxAudioCtx.destination);
+
+        const forwardChunk = (chunk) => {
+          if (!rxActive || !rxWorker) return;
+          if (activeSrc && $("muteRxOnTx").checked) {
+            const zeros = new Float32Array(chunk.length);
+            rxWorker.postMessage({ type: "audio", samples: zeros, sampleRate: inRate }, [zeros.buffer]);
+            return;
+          }
+          rxWorker.postMessage({ type: "audio", samples: chunk, sampleRate: inRate }, [chunk.buffer]);
+        };
+
+        if (workletReady) {
+          try {
+            const worklet = new AudioWorkletNode(rxAudioCtx, "ohfd-mic-processor", {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              channelCount: 1,
+              channelCountMode: "explicit",
+              channelInterpretation: "speakers",
+            });
+            worklet.port.onmessage = (e) => {
+              if (e.data instanceof Float32Array) forwardChunk(e.data);
+            };
+            rxSourceNode.connect(worklet);
+            worklet.connect(rxMuteSink);
+            rxCaptureNode = worklet;
+          } catch {
+            // Fall through to ScriptProcessorNode fallback below
+          }
+        }
+        if (!rxCaptureNode) {
+          const sp = rxAudioCtx.createScriptProcessor(2048, 1, 1);
+          sp.onaudioprocess = (ev) => {
+            const inp = ev.inputBuffer.getChannelData(0);
+            forwardChunk(new Float32Array(inp));
+          };
+          rxSourceNode.connect(sp);
+          sp.connect(rxMuteSink);
+          rxCaptureNode = sp;
+        }
+
+        rxActive = true;
+        rxStarting = false;
+        notifyWorkerTxActive(Boolean(activeSrc));
+        $("btnRxStart").classList.add("hidden");
+        $("btnRxStop").classList.remove("hidden");
+        setRxBadge("Listening", "ok");
+        const rateNote = Math.abs(inRate - 48000) < 1 ? "48 kHz native" : `${inRate} Hz -> 48 kHz resampled`;
+        const watchNote = getRxWatchCall() ? ` • watching ACKs for ${getRxWatchCall()}` : "";
+        setRxStatus(`Listening @ ${getRxCenterHz()} Hz (±100 Hz, ${rateNote}${watchNote}).`, "ok");
+      } catch (err) {
+        cleanupLocals();
+        if (gen !== rxStartGen) return;
+        stopRxListener(true);
+        setRxBadge("Error", "err");
+        setRxStatus(`Could not start listener: ${err.message}`, "err");
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && rxActive && rxAudioCtx && rxAudioCtx.state !== "running") {
+        rxAudioCtx.resume().catch(() => {});
+      }
+    });
+    window.addEventListener("resize", () => {
+      drawRxSpectrum(rxLastSpectrum, getRxCenterHz());
+    });
+
+    $("btnRxStart").addEventListener("click", startRxListener);
+    $("btnRxStop").addEventListener("click", () => stopRxListener(false));
+    $("btnRxDecodeNow").addEventListener("click", () => {
+      if (!rxActive || !rxWorker) {
+        setRxStatus("Start Listening first before decoding.", "err");
+        return;
+      }
+      rxWorker.postMessage({ type: "decodeNow" });
+    });
+    $("btnRxClear").addEventListener("click", () => {
+      rxFrames = [];
+      renderRxLog();
+      $("ackBanner").classList.add("hidden");
+    });
+    $("btnAckDismiss").addEventListener("click", () => {
+      $("ackBanner").classList.add("hidden");
+    });
+    $("rxPreset").addEventListener("change", () => {
+      const v = $("rxPreset").value;
+      if (v !== "custom") {
+        $("rxCenterHz").value = v;
+        saveStationPrefs();
+        syncRxPresetFromInput();
+        sendRxReconfig();
+      }
+    });
+    $("rxCenterHz").addEventListener("change", () => {
+      $("rxCenterHz").value = String(getRxCenterHz());
+      saveStationPrefs();
+      syncRxPresetFromInput();
+      sendRxReconfig();
+    });
+    $("rxTiersMask").addEventListener("change", () => {
+      saveStationPrefs();
+      sendRxReconfig();
+    });
+    $("rxWatchCall").addEventListener("input", () => {
+      saveStationPrefs();
+      if (rxActive && rxWorker) {
+        rxWorker.postMessage({ type: "setMyCall", myCall: getRxWatchCall() });
+      }
+    });
+    $("txGainDb").addEventListener("input", () => {
+      updateTxGainDisplay();
+      saveStationPrefs();
+    });
+    $("muteRxOnTx").addEventListener("change", () => {
+      saveStationPrefs();
+      notifyWorkerTxActive(Boolean(activeSrc));
+    });
+    window.addEventListener("pagehide", () => {
+      stopAudio();
+      stopRxListener(true);
+    });
+    syncRxPresetFromInput();
+    $("rxBufferLabel").textContent = formatRxBufferLabel(0);
+    drawRxSpectrum(null, getRxCenterHz());
 
     function showSchema7SubPane(subId) {
       document.querySelectorAll(".s7-subpane").forEach((el) => el.classList.add("hidden"));
@@ -1090,7 +2098,21 @@
     showSchema7SubPane(Number($("s7-sub").value));
     document.querySelectorAll("input, select").forEach((el) => {
       const onEdit = () => {
-        if (PREF_IDS.includes(el.id)) saveStationPrefs();
+        if (PREF_IDS.includes(el.id) || PREF_CHECKS.includes(el.id)) saveStationPrefs();
+        if (el.id === "callsign" && rxActive && rxWorker) {
+          rxWorker.postMessage({ type: "setMyCall", myCall: getRxWatchCall() });
+        }
+        if (
+          el.id === "txGainDb" ||
+          el.id === "rxPreset" ||
+          el.id === "rxCenterHz" ||
+          el.id === "rxTiersMask" ||
+          el.id === "rxWatchCall" ||
+          el.id === "muteRxOnTx" ||
+          el.id === "rxAckChime"
+        ) {
+          return;
+        }
         refreshEncode();
       };
       el.addEventListener("input", onEdit);

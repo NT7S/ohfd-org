@@ -12,12 +12,16 @@
  *   - Never cache /api/ requests (pass straight through to network).
  */
 
-const CACHE_NAME = "ohfd-tx-v3";
+const CACHE_NAME = "ohfd-tx-v4";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
   "./ohfd-audio.js",
   "./ohfd_encode.wasm",
+  "./ohfd-rx.js",
+  "./ohfd-rx-worker.js",
+  "./ohfd-mic-worklet.js",
+  "./ohfd_decode.wasm",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png",
@@ -90,7 +94,7 @@ self.addEventListener("fetch", (event) => {
       const fresh = await networkFetch;
       if (fresh) return fresh;
 
-      return new Response("Offline — open ohfd.org/tx once while online to cache the WASM encoder.", {
+      return new Response("Offline — open ohfd.org/tx once while online to cache the WASM TX/RX transceiver.", {
         status: 503,
         headers: { "Content-Type": "text/plain; charset=utf-8" },
       });

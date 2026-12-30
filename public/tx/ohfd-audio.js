@@ -1,6 +1,6 @@
 /**
  * ohfd-audio.js — Pure ES module wrapping ohfd_encode.wasm + continuous-phase 8-FSK
- * modulator, 16-bit PCM WAV writer, and Arduino JTEncode v1.6.0 snippet generator.
+ * modulator, 16-bit PCM WAV writer, ALC calibration tone generator, and Arduino JTEncode v1.7.0 snippet generator.
  *
  * Works both in browsers (Cloudflare Pages / static hosting) and in Node.js tests.
  * Copyright (c) 2026 Jason Milldrum (NT7S) / open-hf-2800 contributors — MIT License
@@ -327,8 +327,10 @@ export async function loadOhfdWasm(source = "./ohfd_encode.wasm") {
       throw new Error(ERR_NAMES[rc] || `Encode error (${rc})`);
     }
 
-    const info = new Uint8Array(mem.buffer, ex.ohfd_wasm_info_ptr(), 15).slice();
-    const symbols = new Uint8Array(mem.buffer, ex.ohfd_wasm_syms_ptr(), 172).slice();
+    const infoPtr = ex.ohfd_wasm_info_ptr() >>> 0;
+    const symsPtr = ex.ohfd_wasm_syms_ptr() >>> 0;
+    const info = new Uint8Array(mem.buffer, infoPtr, 15).slice();
+    const symbols = new Uint8Array(mem.buffer, symsPtr, 172).slice();
     const crc24 = (ex.ohfd_wasm_crc24() >>> 0).toString(16).padStart(6, "0");
 
     return {
@@ -434,6 +436,39 @@ export function modulateOhfdAudio(symbols, tierId, opts = {}) {
 }
 
 /**
+ * Convert output gain in dB (-36..0 dB) to linear peak amplitude in (0..0.95].
+ */
+export function dbToLinearGain(gainDb) {
+  if (gainDb === null || gainDb === undefined || (typeof gainDb === "string" && gainDb.trim() === "")) {
+    return Math.min(0.95, Math.pow(10, -12 / 20));
+  }
+  const n = Number(gainDb);
+  const db = Number.isFinite(n) ? Math.max(-36, Math.min(0, n)) : -12;
+  return Math.min(0.95, Math.pow(10, db / 20));
+}
+
+/**
+ * Generate a clean raised-cosine tapered calibration tone for setting portable rig mic/ALC level.
+ */
+export function generateCalibrationTone(freqHz = 2600, durationSec = 2.0, sampleRate = 48000, amplitude = 0.25) {
+  const fs = Number(sampleRate) || 48000;
+  const f = Math.max(300, Math.min(3500, Number(freqHz) || 2600));
+  const dur = Math.max(0.2, Math.min(10.0, Number(durationSec) || 2.0));
+  const amp = Math.max(0.01, Math.min(1.0, Number(amplitude) || 0.25));
+  const n = Math.round(dur * fs);
+  const ramp = Math.min(Math.round(0.015 * fs), Math.floor(n / 4));
+  const out = new Float32Array(n);
+  const w = (2.0 * Math.PI * f) / fs;
+  for (let i = 0; i < n; i++) {
+    let env = 1.0;
+    if (i < ramp) env = 0.5 * (1.0 - Math.cos((Math.PI * i) / ramp));
+    else if (i >= n - ramp) env = 0.5 * (1.0 - Math.cos((Math.PI * (n - 1 - i)) / ramp));
+    out[i] = amp * env * Math.cos(w * i);
+  }
+  return out;
+}
+
+/**
  * Encode mono Float32Array [-1, 1] into a standard 16-bit PCM RIFF/WAVE ArrayBuffer.
  */
 export function encodeWav16(samples, sampleRate) {
@@ -468,7 +503,7 @@ export function encodeWav16(samples, sampleRate) {
 }
 
 /**
- * Generate a ready-to-paste Arduino JTEncode v1.6.0 snippet matching the current frame config.
+ * Generate a ready-to-paste Arduino JTEncode v1.7.0 snippet matching the current frame config.
  */
 export function generateArduinoSnippet(params) {
   const tier = Number(params.tier ?? 0);
