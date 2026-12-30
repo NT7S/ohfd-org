@@ -1283,16 +1283,16 @@ test("POTA bridge chaos: 10 skimmers fan-in collapses to 1 POST + 1 cached park 
     FETCH_FN: makeMockPotaFetch(mock),
   };
 
-  // Register 10 distinct active skimmers
+  // Register 10 distinct active skimmers (valid ITU-format callsigns)
   const skimmers = Array.from({ length: 10 }, (_, i) => ({
-    call: `K7SK${i}`,
+    call: `K7SK${String.fromCharCode(65 + i)}`,
     ip: `198.51.100.${20 + i}`,
   }));
   for (const s of skimmers) {
     await registerSkimmer(env, s.call, s.ip);
   }
 
-  // First try a spoofed spot from a wrong IP claiming to be K7SK0 -> MUST be blocked
+  // First try a spoofed spot from a wrong IP claiming to be K7SKA -> MUST be blocked
   const spoof1 = await worker.fetch(
     new Request("https://ohfd.org/api/v1/spot", {
       method: "POST",
@@ -1303,7 +1303,7 @@ test("POTA bridge chaos: 10 skimmers fan-in collapses to 1 POST + 1 cached park 
         tier: "OHFD30",
         schema_id: 5,
         telemetry: { freq_hz: 14062300, mode: "CW", activity: "US-3186", activity_ref: 3186 },
-        rx_call: "K7SK0",
+        rx_call: "K7SKA",
         rx_grid: "EM18ig",
         freq_hz: 14087600,
         snr_db: -15.0,
@@ -1857,7 +1857,7 @@ test("POTA bridge review hardening: H1-H6, M1-M5, sink happy path, 3x500 & half-
   mock.postHandler = () => new Response("internal_secret_leak_xyz", { status: 500 });
   for (let i = 0; i < 3; i++) {
     const r500 = await processPotaSpot({
-      spot: { tx_call: `W7ER${i}`, rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: tNextHr + 10 + i, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+      spot: { tx_call: `W7ER${String.fromCharCode(65 + i)}`, rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: tNextHr + 10 + i, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
       ipHash,
       env: hiEnv,
       nowSec: tNextHr + 10 + i,
@@ -1873,7 +1873,7 @@ test("POTA bridge review hardening: H1-H6, M1-M5, sink happy path, 3x500 & half-
   const tAfterCb = cbRow.open_until_ts + 1;
   db.raw.prepare("UPDATE skimmers SET last_seen_ts = ? WHERE callsign = 'W7TRST'").run(tAfterCb);
   const rProbeFail = await processPotaSpot({
-    spot: { tx_call: "W7PR1", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: tAfterCb, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "W7PRA", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: tAfterCb, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env: hiEnv,
     nowSec: tAfterCb,
@@ -1886,7 +1886,7 @@ test("POTA bridge review hardening: H1-H6, M1-M5, sink happy path, 3x500 & half-
   db.raw.prepare("UPDATE skimmers SET last_seen_ts = ? WHERE callsign = 'W7TRST'").run(tRecover);
   mock.postHandler = () => new Response(JSON.stringify({ spotId: 77777 }), { status: 200 });
   const rRecover = await processPotaSpot({
-    spot: { tx_call: "W7PR2", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: tRecover, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "W7PRB", rx_call: "W7TRST", tier: "OHFD30", snr_db: -15, ts: tRecover, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env: hiEnv,
     nowSec: tRecover,
@@ -2041,7 +2041,7 @@ test("POTA bridge Grok review hardening: H1 NULL last_ip_hash, M3 400/422 half-o
     .run(nowSec - 1, nowSec - 901);
   mock.postHandler = () => new Response("Unprocessable Entity", { status: 422 });
   const rProbe422 = await processPotaSpot({
-    spot: { tx_call: "W7P422", rx_call: "K7CFIP", tier: "OHFD30", snr_db: -12, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
+    spot: { tx_call: "W7PRBE", rx_call: "K7CFIP", tier: "OHFD30", snr_db: -12, ts: nowSec, telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 } },
     ipHash,
     env,
     nowSec,
@@ -2095,7 +2095,7 @@ test("Dual-stack IPv6 /64 normalization, dual-family hashes, and cryptographic s
   };
 
   // 2. IPv6 privacy address rotation: heartbeat from v6a, spot from v6b (same /64) -> MUST PASS!
-  await registerSkimmer(env, "K7V6", "2001:db8:85a3:1:1111:2222:3333:4444");
+  await registerSkimmer(env, "K7VSX", "2001:db8:85a3:1:1111:2222:3333:4444");
   const rSame64 = await worker.fetch(
     new Request("https://ohfd.org/api/v1/spot", {
       method: "POST",
@@ -2105,7 +2105,7 @@ test("Dual-stack IPv6 /64 normalization, dual-family hashes, and cryptographic s
         tier: "OHFD30",
         schema_id: 5,
         telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
-        rx_call: "K7V6",
+        rx_call: "K7VSX",
         rx_grid: "CN85kb",
         freq_hz: 7046600,
         snr_db: 5.0,
@@ -2126,7 +2126,7 @@ test("Dual-stack IPv6 /64 normalization, dual-family hashes, and cryptographic s
         tier: "OHFD30",
         schema_id: 5,
         telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
-        rx_call: "K7V6",
+        rx_call: "K7VSX",
         rx_grid: "CN85kb",
         freq_hz: 7046600,
         snr_db: 5.0,
@@ -2162,7 +2162,7 @@ test("Dual-stack IPv6 /64 normalization, dual-family hashes, and cryptographic s
       method: "POST",
       headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.40" },
       body: JSON.stringify({
-        tx_call: "K7V4TX/P",
+        tx_call: "K7VTX/P",
         tier: "OHFD30",
         schema_id: 5,
         telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
@@ -2839,24 +2839,24 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
       );
 
     // H1a: dry_run + invalid park MUST NOT enqueue SPOT_REJECTED
-    assert.equal((await postSpot("W7DRY1/P", "US-65000", { ...env, POTA_BRIDGE_MODE: "dry_run" })).status, 201);
+    assert.equal((await postSpot("W7DRYA/P", "US-65000", { ...env, POTA_BRIDGE_MODE: "dry_run" })).status, 201);
     assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue").get().c, 0);
 
     // H1b: sink mode + 200 OK MUST NOT enqueue SPOT_OK
     assert.equal(
-      (await postSpot("W7SNK1/P", "US-3186", { ...env, POTA_BRIDGE_MODE: "sink", POTA_SINK_URL: "https://example.com/sink" })).status,
+      (await postSpot("W7SNKA/P", "US-3186", { ...env, POTA_BRIDGE_MODE: "sink", POTA_SINK_URL: "https://example.com/sink" })).status,
       201
     );
     assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue").get().c, 0);
 
     // H2: Flood 3 distinct invalid-park spots -> capped at ACK_MAX_ENQ_REJECT_GLOBAL_PER_HOUR = 2
-    for (const c of ["W7BAD1/P", "W7BAD2/P", "W7BAD3/P"]) {
+    for (const c of ["W7BADA/P", "W7BADB/P", "W7BADC/P"]) {
       assert.equal((await postSpot(c, "US-65000", env)).status, 201);
     }
     assert.equal(db.raw.prepare("SELECT COUNT(*) AS c FROM spot_ack_queue WHERE reason = 5").get().c, 2);
 
     // Enqueue 1 SPOT_OK AFTER the 2 SPOT_REJECTED rows -> claim MUST still return SPOT_OK first!
-    assert.equal((await postSpot("W1OK1/P", "US-3186", env)).status, 201);
+    assert.equal((await postSpot("W1OKA/P", "US-3186", env)).status, 201);
 
     // H3a: Brand-new Sybil gateway W7SYBL is rejected by 1800s age floor (403)
     const sybilResp = await worker.fetch(
@@ -2880,7 +2880,7 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
     );
     assert.equal(wrongBandAuth.status, 403);
 
-    // H2 priority: NT7S claiming on 20m gets W1OK1 (SPOT_OK) ahead of older W7BAD1/W7BAD2 (SPOT_REJECTED)
+    // H2 priority: NT7S claiming on 20m gets W1OKA (SPOT_OK) ahead of older W7BADA/W7BADB (SPOT_REJECTED)
     const okFirst = await (
       await worker.fetch(
         new Request("https://ohfd.org/api/v1/ack/claim", {
@@ -2891,7 +2891,7 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
         env
       )
     ).json();
-    assert.equal(okFirst.ack.target_call, "W1OK1");
+    assert.equal(okFirst.ack.target_call, "W1OKA");
     assert.equal(okFirst.ack.reason, 4);
 
     // M3: 2-gateway pre-TX skip ping-pong stops cleanly at attempts=3 (final skip marks status='failed')
@@ -2967,7 +2967,7 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
         env
       )
     ).json();
-    assert.equal(cFail.ack.target_call, "W7BAD1");
+    assert.equal(cFail.ack.target_call, "W7BADA");
     const abortAfterKey = await (
       await worker.fetch(
         new Request("https://ohfd.org/api/v1/ack/complete", {
@@ -2991,7 +2991,7 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
       )
     ).json();
     assert.notEqual(peerAfterAbort.ack?.id, cFail.ack.id, "peer must never reclaim an ACK that failed after keying");
-    // Release K7GW's claim on W7BAD2 so expired-lease check below exercises W7BAD2 cleanly
+    // Release K7GW's claim on W7BADB so expired-lease check below exercises W7BADB cleanly
     if (peerAfterAbort.ack) {
       await worker.fetch(
         new Request("https://ohfd.org/api/v1/ack/complete", {
@@ -3016,7 +3016,7 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
         env
       )
     ).json();
-    assert.equal(cExp.ack.target_call, "W7BAD2");
+    assert.equal(cExp.ack.target_call, "W7BADB");
     db.raw.prepare("UPDATE spot_ack_queue SET lease_until_ts = lease_until_ts - 120 WHERE id = ?").run(cExp.ack.id);
     db.raw.prepare("DELETE FROM rate_limits WHERE key LIKE 'ack_claim:%'").run();
     const selfReclaim = await (
@@ -3137,4 +3137,77 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("Strict ITU callsign validation rejects OSD false-decode garbage and accepts international/compound calls", async () => {
+  const valid = [
+    "NT7S",
+    "NT7S-2",
+    "NT7S/P",
+    "VE7/NT7S/P",
+    "W1AW/7",
+    "S53M",
+    "D4C",
+    "3DA0RU",
+    "2E0ABC",
+    "4U1UN",
+    "9A1A",
+    "VK100ANZAC",
+    "OK1HRA",
+    "GM0DYU",
+    "HB9BRJ",
+    "JN1OLJ",
+    "ZL1BCK",
+    "SM7RME",
+    "M9IAN",
+    "VP2E/W1AW",
+    "SV9/OH1VR/P",
+  ];
+  for (const call of valid) {
+    assert.equal(validateCallsign(call), call, `${call} must be accepted`);
+  }
+
+  const invalid = [
+    "RGT9IW5P", // real 80m OSD false decode (3-letter prefix + interleaved digit)
+    "RGT9IW5P-15",
+    "ABCD1234",
+    "K7V6",
+    "W7P422",
+    "999999",
+    "ABCDEF",
+    "N0CALL",
+    "N0CALL/P",
+    "VE7/N0CALL",
+    "NT7S/P/M/Q", // > 2 slashes
+    "NT7S-16", // SSID out of 0..15 range
+    "/NT7S",
+    "NT7S/",
+    "NT7S//P",
+    "P/M", // no ITU core callsign
+  ];
+  for (const call of invalid) {
+    assert.equal(validateCallsign(call), null, `${call} must be rejected`);
+  }
+
+  // Verify live POST /api/v1/spot rejects RGT9IW5P with HTTP 400
+  const db = createMockD1();
+  const env = createEnv(db);
+  const res = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.50" },
+      body: JSON.stringify({
+        tx_call: "RGT9IW5P",
+        tx_ssid: 15,
+        tx_grid: "QH75lx",
+        tier: "OHFD30",
+        rx_call: "OK1HRA",
+        rx_grid: "JO70ur",
+        freq_hz: 3587600,
+        snr_db: 10.2,
+      }),
+    }),
+    env
+  );
+  assert.equal(res.status, 400);
 });

@@ -14,7 +14,13 @@ const PLACEHOLDER_CALLS = new Set([
   "W1AW-TEST",
 ]);
 
-const CALLSIGN_RE = /^[A-Z0-9]{1,4}[0-9][A-Z0-9]{1,4}(?:\/[A-Z0-9]{1,4})?(?:-(?:[0-9]|1[0-5]))?$/;
+// Strict ITU Article 19 amateur callsign structure:
+// Core callsign = prefix ([A-Z]{1,2} | [0-9][A-Z]{1,2} | [A-Z][0-9]) + 1..4 digits + 1..5 letters.
+// Allows optional slash prefix/portable modifiers (e.g. NT7S/P, VE7/NT7S/P, W1AW/7) and -SSID (0..15).
+// Rejects random false-decode garbage like RGT9IW5P (3-letter prefix / interleaved digits).
+const ITU_CORE_CALLSIGN_RE = /^(?:[A-Z]{1,2}|[0-9][A-Z]{1,2}|[A-Z][0-9])[0-9]{1,4}[A-Z]{1,5}$/;
+const SLASH_MOD_RE = /^[A-Z0-9]{1,5}$/;
+const SSID_SUFFIX_RE = /-(?:[0-9]|1[0-5])$/;
 const VALID_TIERS = new Set(["OHFD30", "OHFD60", "OHFD120"]);
 
 /**
@@ -85,9 +91,14 @@ export function validateCallsign(raw) {
   if (typeof raw !== "string") return null;
   const s = raw.trim().toUpperCase();
   if (s.length < 3 || s.length > 16) return null;
-  const base = s.split("-")[0];
+  const base = s.replace(SSID_SUFFIX_RE, "");
+  if (base.includes("-")) return null;
   if (PLACEHOLDER_CALLS.has(s) || PLACEHOLDER_CALLS.has(base)) return null;
-  if (!CALLSIGN_RE.test(s)) return null;
+  const parts = base.split("/");
+  if (parts.length < 1 || parts.length > 3) return null;
+  if (parts.some((p) => !p || (!SLASH_MOD_RE.test(p) && !ITU_CORE_CALLSIGN_RE.test(p)))) return null;
+  if (!parts.some((p) => ITU_CORE_CALLSIGN_RE.test(p))) return null;
+  if (parts.some((p) => PLACEHOLDER_CALLS.has(p))) return null;
   return s;
 }
 
