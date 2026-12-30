@@ -10,11 +10,20 @@ import { getPotaBridgeStats, processPotaSpot } from "./pota.js";
  * Dispatch a newly stored spot to all matching external spotter bridges.
  * Never throws (errors are logged internally so spot ingestion is unaffected).
  */
-export async function dispatchSpotBridges({ spot, ipHash, env, nowSec, logEvent }) {
+export async function dispatchSpotBridges({ spot, ipHash, ipFamily, legacyV6Hash, spotTokenHash, env, nowSec, logEvent }) {
   if (!spot || spot.schema_id !== 5) return [];
   const results = [];
   try {
-    const potaRes = await processPotaSpot({ spot, ipHash, env, nowSec, logEvent });
+    const potaRes = await processPotaSpot({
+      spot,
+      ipHash,
+      ipFamily,
+      legacyV6Hash,
+      spotTokenHash,
+      env,
+      nowSec,
+      logEvent,
+    });
     results.push({ bridge: "pota", ...potaRes });
   } catch (err) {
     logEvent?.("error", "bridge_dispatch_exception", {

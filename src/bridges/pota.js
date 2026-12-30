@@ -14,7 +14,7 @@
  */
 
 import { distanceKm, gridToLatLon } from "../geo.js";
-import { validateCallsign } from "../validate.js";
+import { timingSafeHexEqual, validateCallsign } from "../validate.js";
 
 export const POTA_BRIDGE_NAME = "pota";
 
@@ -414,13 +414,14 @@ async function recordBridgeLog(db, entry) {
 }
 
 /**
- * Gate 2: Verify reporting skimmer is active in D1, matches heartbeated IP hash,
+ * Gate 2: Verify reporting skimmer is active in D1, matches either its cryptographic
+ * station token (immune to IPv4/IPv6 flips/CGNAT) OR its heartbeated IPv4 / IPv6 (/64) hash,
  * and meets anti-Sybil age floor (or is a token-claimed trusted skimmer).
  */
-async function verifySkimmerTrust(db, rxCall, ipHash, cfg, nowSec) {
+async function verifySkimmerTrust(db, rxCall, { ipHash, ipFamily, legacyV6Hash, spotTokenHash }, cfg, nowSec) {
   const row = await db
     .prepare(
-      "SELECT callsign, token_hash, first_seen_ts, last_seen_ts, last_ip_hash FROM skimmers WHERE callsign = ?"
+      "SELECT callsign, token_hash, first_seen_ts, last_seen_ts, last_ip_hash, last_ipv4_hash, last_ipv6_hash FROM skimmers WHERE callsign = ?"
     )
     .bind(rxCall)
     .first();
@@ -434,7 +435,24 @@ async function verifySkimmerTrust(db, rxCall, ipHash, cfg, nowSec) {
       reason: `skimmer heartbeat stale (>${Math.round(cfg.skimmerOnlineSec / 60)}m)`,
     };
   }
-  if (!row.last_ip_hash || !ipHash || row.last_ip_hash !== ipHash) {
+
+  let originVerified = false;
+  if (spotTokenHash) {
+    if (!row.token_hash || !timingSafeHexEqual(row.token_hash, spotTokenHash)) {
+      return { ok: false, reason: "invalid skimmer spot token" };
+    }
+    originVerified = true;
+  } else if (ipHash) {
+    const matchDirect = Boolean(row.last_ip_hash) && row.last_ip_hash === ipHash;
+    const matchV4 = ipFamily === "v4" && Boolean(row.last_ipv4_hash) && row.last_ipv4_hash === ipHash;
+    const matchV6 =
+      ipFamily === "v6" &&
+      ((Boolean(row.last_ipv6_hash) && row.last_ipv6_hash === ipHash) ||
+        (Boolean(legacyV6Hash) && Boolean(row.last_ip_hash) && row.last_ip_hash === legacyV6Hash));
+    originVerified = matchDirect || matchV4 || matchV6;
+  }
+
+  if (!originVerified) {
     return { ok: false, reason: "spot origin IP does not match skimmer heartbeat" };
   }
   const isClaimedTrusted = Boolean(row.token_hash) && cfg.trustedSkimmers.has(rxCall);
@@ -818,7 +836,16 @@ async function releaseClaim(db, claimKey, claimTs, prevRow) {
 /**
  * Process a single newly ingested Schema 5 spot through the POTA bridge pipeline.
  */
-export async function processPotaSpot({ spot, ipHash, env, nowSec, logEvent }) {
+export async function processPotaSpot({
+  spot,
+  ipHash,
+  ipFamily = null,
+  legacyV6Hash = null,
+  spotTokenHash = null,
+  env,
+  nowSec,
+  logEvent,
+}) {
   const cfg = getPotaConfig(env);
   if (cfg.mode === "off") {
     return { action: "skipped_off" };
@@ -949,8 +976,14 @@ export async function processPotaSpot({ spot, ipHash, env, nowSec, logEvent }) {
 
   const claimMode = mappedMode.isQrt ? "QRT" : mappedMode.potaMode;
 
-  // Gate 2: Skimmer origin trust verification
-  const trust = await verifySkimmerTrust(env.DB, spot.rx_call, ipHash, cfg, nowSec);
+  // Gate 2: Skimmer origin trust verification (token OR IPv4/IPv6-/64 hash)
+  const trust = await verifySkimmerTrust(
+    env.DB,
+    spot.rx_call,
+    { ipHash, ipFamily, legacyV6Hash, spotTokenHash },
+    cfg,
+    nowSec
+  );
   if (!trust.ok) {
     await recordBridgeLog(env.DB, {
       ts: nowSec,

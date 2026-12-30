@@ -29,7 +29,7 @@ import {
   normalizeActivatorCall,
   processPotaSpot,
 } from "../src/bridges/pota.js";
-import worker from "../src/index.js";
+import worker, { normalizeClientIp } from "../src/index.js";
 
 /**
  * Minimal Cloudflare D1-compatible adapter backed by in-memory SQLite (node:sqlite).
@@ -42,6 +42,8 @@ function createMockD1() {
   db.exec(migration2Sql);
   const migration3Sql = readFileSync(new URL("../migrations/0003_spot_bridges.sql", import.meta.url), "utf8");
   db.exec(migration3Sql);
+  const migration4Sql = readFileSync(new URL("../migrations/0004_skimmer_dual_stack.sql", import.meta.url), "utf8");
+  db.exec(migration4Sql);
 
   function wrapStmt(sql, params = []) {
     return {
@@ -2037,4 +2039,152 @@ test("POTA bridge Grok review hardening: H1 NULL last_ip_hash, M3 400/422 half-o
   });
   assert.equal(rRedirCheck.action, "bridged_ok");
   assert.equal(capturedRedirect, "error", "bridge fetch must pass redirect: 'error' (M6)");
+});
+
+test("Dual-stack IPv6 /64 normalization, dual-family hashes, and cryptographic spot token auth", async () => {
+  // 1. Unit tests for normalizeClientIp
+  assert.deepEqual(normalizeClientIp("198.51.100.10"), { family: "v4", normalized: "198.51.100.10", raw: "198.51.100.10" });
+  assert.deepEqual(normalizeClientIp("::ffff:198.51.100.10"), { family: "v4", normalized: "198.51.100.10", raw: "::ffff:198.51.100.10" });
+  const v6a = normalizeClientIp("2001:db8:85a3:1:1111:2222:3333:4444");
+  const v6b = normalizeClientIp("2001:0DB8:85A3:0001:aaaa:bbbb:cccc:dddd");
+  const v6other = normalizeClientIp("2001:db8:85a3:2::1");
+  assert.equal(v6a.family, "v6");
+  assert.equal(v6a.normalized, "2001:0db8:85a3:0001::/64");
+  assert.equal(v6a.normalized, v6b.normalized, "rotating IPv6 privacy addresses in same /64 must match");
+  assert.notEqual(v6a.normalized, v6other.normalized, "different /64 prefixes must not match");
+  assert.equal(normalizeClientIp("not-an-ip"), null);
+
+  const db = createMockD1();
+  const mock = { parkGets: [], posts: [] };
+  const env = {
+    ...createEnv(db),
+    POTA_BRIDGE_MODE: "live",
+    POTA_MIN_SKIMMER_AGE_SEC: "0",
+    FETCH_FN: makeMockPotaFetch(mock),
+  };
+
+  // 2. IPv6 privacy address rotation: heartbeat from v6a, spot from v6b (same /64) -> MUST PASS!
+  await registerSkimmer(env, "K7V6", "2001:db8:85a3:1:1111:2222:3333:4444");
+  const rSame64 = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "2001:db8:85a3:1:aaaa:bbbb:cccc:dddd" },
+      body: JSON.stringify({
+        tx_call: "NT7S/P",
+        tier: "OHFD30",
+        schema_id: 5,
+        telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+        rx_call: "K7V6",
+        rx_grid: "CN85kb",
+        freq_hz: 7046600,
+        snr_db: 5.0,
+      }),
+    }),
+    env
+  );
+  assert.equal(rSame64.status, 201);
+  assert.equal(mock.posts.length, 1, "IPv6 RFC 4941 rotation in same /64 must pass Gate 2");
+
+  // Spot from a different /64 -> MUST BE REJECTED!
+  await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "2001:db8:85a3:99::1" },
+      body: JSON.stringify({
+        tx_call: "W1AW/P",
+        tier: "OHFD30",
+        schema_id: 5,
+        telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+        rx_call: "K7V6",
+        rx_grid: "CN85kb",
+        freq_hz: 7046600,
+        snr_db: 5.0,
+      }),
+    }),
+    env
+  );
+  assert.equal(mock.posts.length, 1, "different /64 prefix must fail Gate 2");
+
+  // 3. Dual-stack claimed skimmer preserves BOTH v4 and v6 hashes, AND spot token auth works from ANY IP!
+  const hbV4 = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.40" },
+      body: JSON.stringify({ callsign: "K7DUAL", grid: "CN85kb", bands: ["40m"], token: "dual-stack-secret-123" }),
+    }),
+    env
+  );
+  assert.equal(hbV4.status, 200);
+  const hbV6 = await worker.fetch(
+    new Request("https://ohfd.org/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "2001:db8:cafe:1::55" },
+      body: JSON.stringify({ callsign: "K7DUAL", grid: "CN85kb", bands: ["40m"], token: "dual-stack-secret-123" }),
+    }),
+    env
+  );
+  assert.equal(hbV6.status, 200);
+
+  // Spot arriving over original IPv4 still matches last_ipv4_hash even after IPv6 heartbeat!
+  await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.40" },
+      body: JSON.stringify({
+        tx_call: "K7V4TX/P",
+        tier: "OHFD30",
+        schema_id: 5,
+        telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+        rx_call: "K7DUAL",
+        rx_grid: "CN85kb",
+        freq_hz: 7046600,
+        snr_db: 2.0,
+      }),
+    }),
+    env
+  );
+  assert.equal(mock.posts.length, 2, "dual-stack skimmer must still match IPv4 after IPv6 heartbeat");
+
+  // Spot with valid token succeeds from a completely different CGNAT/roaming IP, and wrong token is rejected!
+  await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.222" },
+      body: JSON.stringify({
+        tx_call: "K7BADT/P",
+        tier: "OHFD30",
+        schema_id: 5,
+        telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+        rx_call: "K7DUAL",
+        rx_grid: "CN85kb",
+        freq_hz: 7046600,
+        snr_db: 2.0,
+        token: "wrong-secret-token",
+      }),
+    }),
+    env
+  );
+  assert.equal(mock.posts.length, 2, "invalid spot token must fail Gate 2");
+
+  await worker.fetch(
+    new Request("https://ohfd.org/api/v1/spot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.222" },
+      body: JSON.stringify({
+        tx_call: "K7TOKT/P",
+        tier: "OHFD30",
+        schema_id: 5,
+        telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+        rx_call: "K7DUAL",
+        rx_grid: "CN85kb",
+        freq_hz: 7046600,
+        snr_db: 2.0,
+        token: "dual-stack-secret-123",
+      }),
+    }),
+    env
+  );
+  assert.equal(mock.posts.length, 3, "valid spot token must pass Gate 2 from any IP");
+  const statsStr = await (await worker.fetch(new Request("https://ohfd.org/api/v1/bridge/stats"), env)).text();
+  assert.doesNotMatch(statsStr, /dual-stack-secret-123/, "spot token must never leak to bridge stats");
 });

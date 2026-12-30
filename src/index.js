@@ -111,14 +111,70 @@ async function checkRateLimit(db, key, limit, windowSec, nowSec) {
   return { allowed: true, count: existing.count + 1 };
 }
 
+/**
+ * Normalize a client IP for origin hashing:
+ * - IPv4 (and IPv4-mapped ::ffff:a.b.c.d) -> exact dotted-quad (preserves existing v4 hashes)
+ * - IPv6 -> zero-padded /64 prefix (absorbs RFC 4941 rotating temporary interface IDs)
+ */
+export function normalizeClientIp(rawIp) {
+  if (typeof rawIp !== "string") return null;
+  let ip = rawIp.trim().toLowerCase();
+  if (!ip) return null;
+  const pct = ip.indexOf("%");
+  if (pct !== -1) ip = ip.slice(0, pct);
+
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    const octets = ip.split(".").map(Number);
+    if (octets.every((o) => o >= 0 && o <= 255)) {
+      return { family: "v4", normalized: octets.join("."), raw: ip };
+    }
+    return null;
+  }
+
+  const v4Mapped = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (v4Mapped) {
+    const octets = v4Mapped[1].split(".").map(Number);
+    if (octets.every((o) => o >= 0 && o <= 255)) {
+      return { family: "v4", normalized: octets.join("."), raw: ip };
+    }
+    return null;
+  }
+
+  if (!ip.includes(":")) return null;
+  const dbl = ip.split("::");
+  if (dbl.length > 2) return null;
+  const left = dbl[0] ? dbl[0].split(":") : [];
+  const right = dbl.length === 2 && dbl[1] ? dbl[1].split(":") : [];
+  const totalParts = left.length + right.length;
+  if (dbl.length === 1 && totalParts !== 8) return null;
+  if (dbl.length === 2 && totalParts > 7) return null;
+
+  const missing = 8 - totalParts;
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+  const padded = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    padded.push(g.padStart(4, "0"));
+  }
+  return { family: "v6", normalized: `${padded.slice(0, 4).join(":")}::/64`, raw: ip };
+}
+
 async function getClientIpInfo(request) {
   const cfIp = request.headers.get("CF-Connecting-IP")?.trim() || "";
   const xffIp = request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() || "";
-  const rateIp = cfIp || xffIp || "unknown";
-  const rateKeyHash = await sha256Hex(`ohfd-ip-v1:${rateIp}`);
+  const normCf = cfIp ? normalizeClientIp(cfIp) : null;
+  const normRate = normCf || (xffIp ? normalizeClientIp(xffIp) : null);
+
+  const rateKeyHash = await sha256Hex(`ohfd-ip-v1:${normRate ? normRate.normalized : "unknown"}`);
   // Only trust Cloudflare's edge-injected CF-Connecting-IP for skimmer origin verification (L4)
-  const verifiedHash = cfIp ? rateKeyHash : null;
-  return { rateKeyHash, verifiedHash };
+  if (!normCf) {
+    return { rateKeyHash, verifiedHash: null, family: null, legacyV6Hash: null };
+  }
+  const verifiedHash = rateKeyHash;
+  const legacyV6Hash =
+    normCf.family === "v6" ? await sha256Hex(`ohfd-ip-v1:${cfIp}`) : null;
+  return { rateKeyHash, verifiedHash, family: normCf.family, legacyV6Hash };
 }
 
 function computeSkimmerStatus(lastSeenTs, nowSec) {
@@ -375,10 +431,24 @@ async function handlePostHeartbeat(request, env, nowSec) {
   }
 
   const existing = await env.DB.prepare(
-    "SELECT token_hash, first_seen_ts, last_seen_ts, last_ip_hash, bands_json, dials_json, band_ts_json FROM skimmers WHERE callsign = ?"
+    "SELECT token_hash, first_seen_ts, last_seen_ts, last_ip_hash, last_ipv4_hash, last_ipv6_hash, bands_json, dials_json, band_ts_json FROM skimmers WHERE callsign = ?"
   )
     .bind(hb.callsign)
     .first();
+
+  const matchesStoredIp = (row) => {
+    if (!row || !ipInfo.verifiedHash) return false;
+    if (row.last_ip_hash && row.last_ip_hash === ipInfo.verifiedHash) return true;
+    if (ipInfo.family === "v4" && row.last_ipv4_hash && row.last_ipv4_hash === ipInfo.verifiedHash) return true;
+    if (
+      ipInfo.family === "v6" &&
+      ((row.last_ipv6_hash && row.last_ipv6_hash === ipInfo.verifiedHash) ||
+        (ipInfo.legacyV6Hash && row.last_ip_hash && row.last_ip_hash === ipInfo.legacyV6Hash))
+    ) {
+      return true;
+    }
+    return false;
+  };
 
   // Optional soft station-ownership token verification (constant-time SHA-256 compare)
   let tokenHashToStore = existing?.token_hash || null;
@@ -398,8 +468,7 @@ async function handlePostHeartbeat(request, env, nowSec) {
   } else if (existing) {
     // Existing unclaimed row: guard against hijacking online rows (including NULL last_ip_hash),
     // and prevent 2-step token takeover after dormant IP changes (H1, M4).
-    const hasPriorIp = Boolean(existing.last_ip_hash);
-    const sameKnownIp = hasPriorIp && Boolean(ipInfo.verifiedHash) && existing.last_ip_hash === ipInfo.verifiedHash;
+    const sameKnownIp = matchesStoredIp(existing);
     const isRecentlyActive = nowSec - Number(existing.last_seen_ts || 0) <= STALE_WINDOW_SEC;
 
     if (!sameKnownIp && isRecentlyActive) {
@@ -439,9 +508,15 @@ async function handlePostHeartbeat(request, env, nowSec) {
     ? parseBandTsMap(existing.band_ts_json, existing.bands_json, existing.last_seen_ts)
     : {};
 
-  // Allow token-authenticated skimmers whose IP changed (e.g. DHCP/CGNAT) to update last_ip_hash immediately
+  // Allow token-authenticated skimmers whose IP or address family changed to update immediately
+  const familySlotMatches =
+    ipInfo.family === "v4"
+      ? existing?.last_ipv4_hash === ipInfo.verifiedHash
+      : ipInfo.family === "v6"
+        ? existing?.last_ipv6_hash === ipInfo.verifiedHash
+        : true;
   const verifiedIpChanged =
-    tokenVerified && Boolean(ipInfo.verifiedHash) && existing?.last_ip_hash !== ipInfo.verifiedHash;
+    tokenVerified && Boolean(ipInfo.verifiedHash) && (!familySlotMatches || existing?.last_ip_hash !== ipInfo.verifiedHash);
 
   // Per-band write cooldown: only throttle when EVERY reported band was already written recently.
   if (existing && hb.bands.length > 0 && !verifiedIpChanged) {
@@ -500,27 +575,41 @@ async function handlePostHeartbeat(request, env, nowSec) {
   ].sort((a, b) => a - b);
   const finalDials = mergedDials.length > 0 ? mergedDials : hb.dials_hz;
 
-  // Reset first_seen_ts whenever an unclaimed row transitions from NULL last_ip_hash
-  // OR reappears from a different IP after going dormant, so it can never inherit prior trust age (H1, M4).
+  // Reset first_seen_ts and clear stale other-family IP hash whenever an unclaimed row transitions
+  // from NULL last_ip_hash OR reappears from a different IP after going dormant (H1, M4).
   const unclaimedOriginChanged =
     Boolean(existing) &&
     !existing.token_hash &&
     Boolean(ipInfo.verifiedHash) &&
-    (!existing.last_ip_hash || existing.last_ip_hash !== ipInfo.verifiedHash);
+    !matchesStoredIp(existing);
   const firstSeenToStore = unclaimedOriginChanged
     ? nowSec
     : Number(existing?.first_seen_ts || nowSec);
 
+  const nextIpv4Hash =
+    ipInfo.family === "v4"
+      ? ipInfo.verifiedHash
+      : unclaimedOriginChanged
+        ? null
+        : existing?.last_ipv4_hash || null;
+  const nextIpv6Hash =
+    ipInfo.family === "v6"
+      ? ipInfo.verifiedHash
+      : unclaimedOriginChanged
+        ? null
+        : existing?.last_ipv6_hash || null;
+
   const region = classifyRegion(hb.lat, hb.lon);
   await env.DB.prepare(
-    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, token_hash, last_ip_hash, first_seen_ts, last_seen_ts) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, token_hash, last_ip_hash, last_ipv4_hash, last_ipv6_hash, first_seen_ts, last_seen_ts) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
       "ON CONFLICT(callsign) DO UPDATE SET " +
       "grid = excluded.grid, lat = excluded.lat, lon = excluded.lon, region = excluded.region, " +
       "bands_json = excluded.bands_json, dials_json = excluded.dials_json, band_ts_json = excluded.band_ts_json, " +
       "software = excluded.software, rig = excluded.rig, antenna = excluded.antenna, web_url = excluded.web_url, " +
       "spots_24h = excluded.spots_24h, token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
       "last_ip_hash = COALESCE(excluded.last_ip_hash, skimmers.last_ip_hash), " +
+      "last_ipv4_hash = excluded.last_ipv4_hash, last_ipv6_hash = excluded.last_ipv6_hash, " +
       "first_seen_ts = excluded.first_seen_ts, last_seen_ts = excluded.last_seen_ts"
   )
     .bind(
@@ -539,6 +628,8 @@ async function handlePostHeartbeat(request, env, nowSec) {
       hb.spots_24h,
       tokenHashToStore,
       ipInfo.verifiedHash,
+      nextIpv4Hash,
+      nextIpv6Hash,
       firstSeenToStore,
       nowSec
     )
@@ -1081,9 +1172,13 @@ async function handlePostSpot(request, env, ctx, nowSec) {
       distance_km: distKm,
     });
     if (sp.schema_id === 5) {
+      const spotTokenHash = sp.token ? await sha256Hex(sp.token) : null;
       const bridgePromise = dispatchSpotBridges({
         spot: sp,
         ipHash: ipInfo.verifiedHash,
+        ipFamily: ipInfo.family,
+        legacyV6Hash: ipInfo.legacyV6Hash,
+        spotTokenHash,
         env,
         nowSec,
         logEvent,

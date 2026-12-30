@@ -404,6 +404,14 @@ export function validateSpot(body, nowSec) {
     ts = parsedTs;
   }
 
+  let token = null;
+  if (body.token !== undefined && body.token !== null && body.token !== "") {
+    if (typeof body.token !== "string" || body.token.length < 8 || body.token.length > 128) {
+      return { ok: false, error: "token must be 8..128 characters if provided" };
+    }
+    token = body.token;
+  }
+
   return {
     ok: true,
     value: {
@@ -420,6 +428,7 @@ export function validateSpot(body, nowSec) {
       band,
       freq_hz: freqHz,
       snr_db: Math.round(snrDb * 10) / 10,
+      token,
     },
   };
 }
