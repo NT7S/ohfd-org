@@ -1105,7 +1105,7 @@ export async function processPotaSpot({
         outcome: "rejected_invalid_park",
         detail: !park.exists ? "park reference not found in pota.app" : "park is inactive in pota.app",
       });
-      return { action: "rejected_invalid_park" };
+      return { action: "rejected_invalid_park", mode: cfg.mode, reference: targetRef, activator };
     }
     if (spot.tx_grid && typeof park.lat === "number" && typeof park.lon === "number") {
       const txPos = gridToLatLon(spot.tx_grid);
@@ -1299,7 +1299,7 @@ export async function processPotaSpot({
       http_status: postRes.status,
       upstream_spot_id: upstreamSpotId,
     });
-    return { action: "bridged_ok", httpStatus: postRes.status, upstreamSpotId, payload };
+    return { action: "bridged_ok", mode: cfg.mode, httpStatus: postRes.status, upstreamSpotId, payload };
   }
 
   // Non-2xx response: log raw snippet privately, store sanitized status summary publicly
