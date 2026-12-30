@@ -207,6 +207,13 @@
       cursor: pointer;
     }
     .ack-banner {
+      position: fixed;
+      top: max(0.75rem, env(safe-area-inset-top));
+      left: 0.75rem;
+      right: 0.75rem;
+      max-width: 760px;
+      margin: 0 auto;
+      z-index: 150;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -214,18 +221,20 @@
       gap: 0.65rem;
       padding: 0.85rem 1rem;
       border-radius: 10px;
-      border: 1px solid #1e5642;
-      background: linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(6, 78, 59, 0.28));
+      border: 1px solid #10b981;
+      background: linear-gradient(135deg, rgba(6, 78, 59, 0.96), rgba(4, 47, 46, 0.96));
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+      backdrop-filter: blur(10px);
       color: #ecfdf5;
     }
     .ack-banner.ack-rejected {
-      border-color: #991b1b;
-      background: linear-gradient(135deg, rgba(239, 68, 68, 0.2), rgba(127, 29, 29, 0.3));
+      border-color: #ef4444;
+      background: linear-gradient(135deg, rgba(127, 29, 29, 0.96), rgba(69, 10, 10, 0.96));
       color: #fef2f2;
     }
     .ack-banner.ack-info {
-      border-color: #1d4ed8;
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.16), rgba(30, 58, 138, 0.28));
+      border-color: #38bdf8;
+      background: linear-gradient(135deg, rgba(30, 58, 138, 0.96), rgba(15, 23, 42, 0.96));
       color: #eff6ff;
     }
     .ack-title {
@@ -537,14 +546,14 @@
     <p>Encode and decode open-hf-2800 deep-SNR 8-FSK frames in your browser &mdash; works offline in Airplane Mode once cached, calibrates rig ALC, plays live USB audio, listens via mic for live OHFD frames &amp; closed-loop Schema 7.0 Spot-ACKs, exports <code>.wav</code>, or copies <code>Etherkit JTEncode v1.7.0</code> Arduino code.</p>
   </header>
 
-  <main>
-    <div id="ackBanner" class="ack-banner full-span hidden" role="status" aria-live="polite">
-      <div>
-        <div id="ackBannerTitle" class="ack-title"></div>
-        <div id="ackBannerMeta" class="ack-meta"></div>
-      </div>
-      <button id="btnAckDismiss" class="btn small" type="button">Dismiss</button>
+  <div id="ackBanner" class="ack-banner hidden" role="status" aria-live="polite">
+    <div>
+      <div id="ackBannerTitle" class="ack-title"></div>
+      <div id="ackBannerMeta" class="ack-meta"></div>
     </div>
+    <button id="btnAckDismiss" class="btn small" type="button">Dismiss</button>
+  </div>
+  <main>
     <section class="card">
       <h2>1. Frame &amp; Payload</h2>
       <div class="presets">
@@ -1601,7 +1610,7 @@
       const banner = $("ackBanner");
       const title = $("ackBannerTitle");
       const meta = $("ackBannerMeta");
-      banner.className = `ack-banner full-span ${ack.kind === "rejected" ? "ack-rejected" : ack.kind === "ok" ? "ack-ok" : "ack-info"}`;
+      banner.className = `ack-banner ${ack.kind === "rejected" ? "ack-rejected" : ack.kind === "ok" ? "ack-ok" : "ack-info"}`;
       const icon = ack.kind === "rejected" ? "✖" : ack.kind === "ok" ? "✓" : "★";
       const verb =
         ack.reasonLabel === "SPOT_OK"
