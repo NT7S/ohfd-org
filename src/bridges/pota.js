@@ -421,7 +421,7 @@ async function recordBridgeLog(db, entry) {
 async function verifySkimmerTrust(db, rxCall, { ipHash, ipFamily, legacyV6Hash, spotTokenHash }, cfg, nowSec) {
   const row = await db
     .prepare(
-      "SELECT callsign, token_hash, first_seen_ts, last_seen_ts, last_ip_hash, last_ipv4_hash, last_ipv6_hash FROM skimmers WHERE callsign = ?"
+      "SELECT callsign, token_hash, first_seen_ts, last_seen_ts, last_ip_hash, last_ipv4_hash, last_ipv6_hash, ipv4_first_seen_ts, ipv6_first_seen_ts FROM skimmers WHERE callsign = ?"
     )
     .bind(rxCall)
     .first();
@@ -456,10 +456,17 @@ async function verifySkimmerTrust(db, rxCall, { ipHash, ipFamily, legacyV6Hash, 
     return { ok: false, reason: "spot origin IP does not match skimmer heartbeat" };
   }
   const isClaimedTrusted = Boolean(row.token_hash) && cfg.trustedSkimmers.has(rxCall);
+  const effectiveFirstSeen = spotTokenHash
+    ? Number(row.first_seen_ts || nowSec)
+    : ipFamily === "v4"
+      ? Number(row.ipv4_first_seen_ts || row.first_seen_ts || nowSec)
+      : ipFamily === "v6"
+        ? Number(row.ipv6_first_seen_ts || row.first_seen_ts || nowSec)
+        : Number(row.first_seen_ts || nowSec);
   if (
     cfg.minSkimmerAgeSec > 0 &&
     !isClaimedTrusted &&
-    nowSec - Number(row.first_seen_ts || nowSec) < cfg.minSkimmerAgeSec
+    nowSec - effectiveFirstSeen < cfg.minSkimmerAgeSec
   ) {
     return { ok: false, reason: `skimmer newer than ${cfg.minSkimmerAgeSec}s trust floor` };
   }

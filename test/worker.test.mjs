@@ -66,6 +66,8 @@ function createMockD1() {
   db.exec(migration4Sql);
   const migration5Sql = readFileSync(new URL("../migrations/0005_spot_ack_queue.sql", import.meta.url), "utf8");
   db.exec(migration5Sql);
+  const migration6Sql = readFileSync(new URL("../migrations/0006_skimmer_dual_stack_asn.sql", import.meta.url), "utf8");
+  db.exec(migration6Sql);
 
   function wrapStmt(sql, params = []) {
     return {
@@ -3081,9 +3083,9 @@ test("Spot-ACK review hardening: H1 dry_run/sink isolation, H2 reject-flood cap 
     );
     assert.equal(sybilWithPotaZero.status, 403, "POTA_MIN_SKIMMER_AGE_SEC=0 must not disable ACK 1800s age floor");
 
-    // Pre-migration-0005 safety: DB with only 0001-0004 applied must never 500 on stats/claim/cron
+    // Pre-migration-0005 safety: DB missing 0005_spot_ack_queue.sql must never 500 on stats/claim/cron
     const preDb = new DatabaseSync(":memory:");
-    for (const f of ["0001_init.sql", "0002_skimmer_band_ts.sql", "0003_spot_bridges.sql", "0004_skimmer_dual_stack.sql"]) {
+    for (const f of ["0001_init.sql", "0002_skimmer_band_ts.sql", "0003_spot_bridges.sql", "0004_skimmer_dual_stack.sql", "0006_skimmer_dual_stack_asn.sql"]) {
       preDb.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
     }
     const wrapPre = (sql, params = []) => ({
@@ -3210,4 +3212,139 @@ test("Strict ITU callsign validation rejects OSD false-decode garbage and accept
     env
   );
   assert.equal(res.status, 400);
+});
+
+test("Unclaimed dual-stack skimmer binds complementary IPv4/IPv6 on same ASN without inheriting trust age or allowing hijack", async () => {
+  const db = createMockD1();
+  const mock = { parkGets: [], posts: [] };
+  const env = {
+    ...createEnv(db),
+    POTA_BRIDGE_MODE: "live",
+    POTA_MIN_SKIMMER_AGE_SEC: "1800",
+    FETCH_FN: makeMockPotaFetch(mock),
+  };
+
+  const makeCfReq = (url, ip, asn, body) => {
+    const req = new Request(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+      body: JSON.stringify(body),
+    });
+    if (asn !== null && asn !== undefined) {
+      Object.defineProperty(req, "cf", { value: { asn }, configurable: true });
+    }
+    return req;
+  };
+
+  // 1. IZ3NVR registers unclaimed over IPv4 on Fastweb AS12874 (aged > 24h)
+  const hbV4 = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/heartbeat", "198.51.100.77", 12874, {
+      callsign: "IZ3NVR",
+      grid: "JN65ep",
+      bands: ["20m"],
+      software: "ohfd-decode 0.7.1-beta.2",
+    }),
+    env
+  );
+  assert.equal(hbV4.status, 200);
+  const oldTs = Math.floor(Date.now() / 1000) - 90000;
+  db.raw.prepare("UPDATE skimmers SET first_seen_ts = ? WHERE callsign = 'IZ3NVR'").run(oldTs);
+
+  // 2. Attacker on a DIFFERENT ASN (9999) trying IPv6 MUST be rejected with 403
+  const badAsnV6 = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/heartbeat", "2001:db8:bad:1::1", 9999, {
+      callsign: "IZ3NVR",
+      grid: "JN65ep",
+      bands: ["30m"],
+    }),
+    env
+  );
+  assert.equal(badAsnV6.status, 403);
+
+  // 3. Same-ASN IPv6 trying to claim a token directly MUST be rejected with 403
+  const tokAttemptV6 = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/heartbeat", "2001:db8:1287:1::5", 12874, {
+      callsign: "IZ3NVR",
+      grid: "JN65ep",
+      bands: ["30m"],
+      token: "attacker-token-claim",
+    }),
+    env
+  );
+  assert.equal(tokAttemptV6.status, 403);
+
+  // 4. Legitimate Happy Eyeballs tokenless IPv6 on SAME ASN (12874) succeeds even within 240s cooldown!
+  const hbV6 = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/heartbeat", "2001:db8:1287:1::5", 12874, {
+      callsign: "IZ3NVR",
+      grid: "JN65ep",
+      bands: ["20m"],
+      software: "ohfd-decode 0.7.1-beta.2",
+    }),
+    env
+  );
+  assert.equal(hbV6.status, 200);
+  const row = db.raw.prepare("SELECT last_ipv4_hash, last_ipv6_hash, first_seen_ts, ipv4_first_seen_ts, ipv6_first_seen_ts, last_asn FROM skimmers WHERE callsign = 'IZ3NVR'").get();
+  assert.ok(row.last_ipv4_hash, "IPv4 hash must be preserved");
+  assert.ok(row.last_ipv6_hash, "IPv6 hash must now be populated");
+  assert.equal(row.last_asn, 12874);
+  assert.equal(row.first_seen_ts, oldTs, "primary first_seen_ts must stay aged");
+  assert.equal(row.ipv4_first_seen_ts, null, "primary IPv4 inherits aged first_seen_ts");
+  assert.ok(row.ipv6_first_seen_ts > oldTs + 80000, "newly bound IPv6 must start its own age clock");
+
+  // 5. Second IPv6 /64 on the SAME ASN (12874) MUST be rejected with 403 now that v6 slot is bound
+  const secondV6 = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/heartbeat", "2001:db8:1287:99::5", 12874, {
+      callsign: "IZ3NVR",
+      grid: "JN65ep",
+      bands: ["40m"],
+    }),
+    env
+  );
+  assert.equal(secondV6.status, 403);
+
+  // 6. Newly bound IPv6 CANNOT claim a station token immediately (must wait 24h on v6)
+  const tokFollowupV6 = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/heartbeat", "2001:db8:1287:1::5", 12874, {
+      callsign: "IZ3NVR",
+      grid: "JN65ep",
+      bands: ["40m"],
+      token: "too-early-v6-claim",
+    }),
+    env
+  );
+  assert.equal(tokFollowupV6.status, 403);
+
+  // 7. Newly bound IPv6 CANNOT bypass 1800s POTA bridge age floor, while aged IPv4 STILL bridges immediately!
+  const spotV6TooNew = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/spot", "2001:db8:1287:1::5", 12874, {
+      tx_call: "NT7S/P",
+      tier: "OHFD30",
+      schema_id: 5,
+      telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+      rx_call: "IZ3NVR",
+      rx_grid: "JN65ep",
+      freq_hz: 14087600,
+      snr_db: -10.0,
+    }),
+    env
+  );
+  assert.equal(spotV6TooNew.status, 201);
+  assert.equal(mock.posts.length, 0, "newly bound IPv6 must not inherit IPv4 trust age for POTA bridging");
+
+  const spotV4Aged = await worker.fetch(
+    makeCfReq("https://ohfd.org/api/v1/spot", "198.51.100.77", 12874, {
+      tx_call: "W1AW/P",
+      tier: "OHFD30",
+      schema_id: 5,
+      telemetry: { freq_hz: 14062300, mode: "CW", activity_ref: 3186 },
+      rx_call: "IZ3NVR",
+      rx_grid: "JN65ep",
+      freq_hz: 14087600,
+      snr_db: -10.0,
+    }),
+    env
+  );
+  assert.equal(spotV4Aged.status, 201);
+  assert.equal(mock.posts.length, 1, "original aged IPv4 must continue bridging normally");
 });

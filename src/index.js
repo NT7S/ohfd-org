@@ -431,8 +431,11 @@ async function handlePostHeartbeat(request, env, nowSec) {
     return jsonResponse({ ok: false, error: "Rate limit exceeded; retry in 60s" }, 429);
   }
 
+  const rawAsn = Number(request.cf?.asn);
+  const clientAsn = Number.isInteger(rawAsn) && rawAsn > 0 ? rawAsn : null;
+
   const existing = await env.DB.prepare(
-    "SELECT token_hash, first_seen_ts, last_seen_ts, last_ip_hash, last_ipv4_hash, last_ipv6_hash, bands_json, dials_json, band_ts_json FROM skimmers WHERE callsign = ?"
+    "SELECT token_hash, first_seen_ts, last_seen_ts, last_ip_hash, last_ipv4_hash, last_ipv6_hash, last_asn, ipv4_first_seen_ts, ipv6_first_seen_ts, bands_json, dials_json, band_ts_json FROM skimmers WHERE callsign = ?"
   )
     .bind(hb.callsign)
     .first();
@@ -454,6 +457,8 @@ async function handlePostHeartbeat(request, env, nowSec) {
   // Optional soft station-ownership token verification (constant-time SHA-256 compare)
   let tokenHashToStore = existing?.token_hash || null;
   let tokenVerified = false;
+  const sameKnownIp = matchesStoredIp(existing);
+  let dualStackComplementaryFill = false;
   if (existing?.token_hash) {
     if (!hb.token) {
       return jsonResponse(
@@ -469,10 +474,23 @@ async function handlePostHeartbeat(request, env, nowSec) {
   } else if (existing) {
     // Existing unclaimed row: guard against hijacking online rows (including NULL last_ip_hash),
     // and prevent 2-step token takeover after dormant IP changes (H1, M4).
-    const sameKnownIp = matchesStoredIp(existing);
+    // Allow unclaimed dual-stack skimmers (e.g. Happy Eyeballs switching IPv4 <-> IPv6 on the
+    // exact same ISP ASN) to populate an empty complementary address family slot WITHOUT
+    // overwriting the existing family, claiming a token, or inheriting the other family's trust age.
     const isRecentlyActive = nowSec - Number(existing.last_seen_ts || 0) <= STALE_WINDOW_SEC;
+    const sameKnownAsn =
+      clientAsn !== null &&
+      Number.isInteger(Number(existing.last_asn)) &&
+      Number(existing.last_asn) > 0 &&
+      Number(existing.last_asn) === clientAsn;
+    dualStackComplementaryFill =
+      !sameKnownIp &&
+      Boolean(ipInfo.verifiedHash) &&
+      sameKnownAsn &&
+      ((ipInfo.family === "v6" && Boolean(existing.last_ipv4_hash) && !existing.last_ipv6_hash) ||
+        (ipInfo.family === "v4" && Boolean(existing.last_ipv6_hash) && !existing.last_ipv4_hash));
 
-    if (!sameKnownIp && isRecentlyActive) {
+    if (!sameKnownIp && !dualStackComplementaryFill && isRecentlyActive) {
       return jsonResponse(
         {
           ok: false,
@@ -482,7 +500,13 @@ async function handlePostHeartbeat(request, env, nowSec) {
       );
     }
     if (hb.token) {
-      const establishedOnSameIp = sameKnownIp && nowSec - Number(existing.first_seen_ts || nowSec) >= 86400;
+      const familyFirstSeen =
+        ipInfo.family === "v4"
+          ? Number(existing.ipv4_first_seen_ts || existing.first_seen_ts || nowSec)
+          : ipInfo.family === "v6"
+            ? Number(existing.ipv6_first_seen_ts || existing.first_seen_ts || nowSec)
+            : Number(existing.first_seen_ts || nowSec);
+      const establishedOnSameIp = sameKnownIp && nowSec - familyFirstSeen >= 86400;
       if (!establishedOnSameIp) {
         return jsonResponse(
           {
@@ -509,7 +533,8 @@ async function handlePostHeartbeat(request, env, nowSec) {
     ? parseBandTsMap(existing.band_ts_json, existing.bands_json, existing.last_seen_ts)
     : {};
 
-  // Allow token-authenticated skimmers whose IP or address family changed to update immediately
+  // Allow token-authenticated IP changes, dual-stack complementary fills, and first-time ASN
+  // capture on verified IPs to persist immediately without waiting out the write cooldown.
   const familySlotMatches =
     ipInfo.family === "v4"
       ? existing?.last_ipv4_hash === ipInfo.verifiedHash
@@ -517,7 +542,11 @@ async function handlePostHeartbeat(request, env, nowSec) {
         ? existing?.last_ipv6_hash === ipInfo.verifiedHash
         : true;
   const verifiedIpChanged =
-    tokenVerified && Boolean(ipInfo.verifiedHash) && (!familySlotMatches || existing?.last_ip_hash !== ipInfo.verifiedHash);
+    (tokenVerified &&
+      Boolean(ipInfo.verifiedHash) &&
+      (!familySlotMatches || existing?.last_ip_hash !== ipInfo.verifiedHash)) ||
+    dualStackComplementaryFill ||
+    (sameKnownIp && clientAsn !== null && Number(existing?.last_asn || 0) !== clientAsn);
 
   // Per-band write cooldown: only throttle when EVERY reported band was already written recently.
   if (existing && hb.bands.length > 0 && !verifiedIpChanged) {
@@ -578,15 +607,21 @@ async function handlePostHeartbeat(request, env, nowSec) {
 
   // Reset first_seen_ts and clear stale other-family IP hash whenever an unclaimed row transitions
   // from NULL last_ip_hash OR reappears from a different IP after going dormant (H1, M4).
+  // A dual-stack complementary fill on the same ISP ASN preserves the existing family and starts
+  // an independent trust-age clock for the newly populated family.
   const unclaimedOriginChanged =
     Boolean(existing) &&
     !existing.token_hash &&
     Boolean(ipInfo.verifiedHash) &&
-    !matchesStoredIp(existing);
+    !sameKnownIp &&
+    !dualStackComplementaryFill;
   const firstSeenToStore = unclaimedOriginChanged
     ? nowSec
     : Number(existing?.first_seen_ts || nowSec);
 
+  const nextLastIpHash = dualStackComplementaryFill
+    ? existing?.last_ip_hash || ipInfo.verifiedHash
+    : ipInfo.verifiedHash;
   const nextIpv4Hash =
     ipInfo.family === "v4"
       ? ipInfo.verifiedHash
@@ -600,10 +635,26 @@ async function handlePostHeartbeat(request, env, nowSec) {
         ? null
         : existing?.last_ipv6_hash || null;
 
+  // Only stamp per-family first_seen_ts when a complementary dual-stack family is newly bound;
+  // primary families inherit first_seen_ts directly (reset on unclaimedOriginChanged).
+  const nextIpv4FirstSeen =
+    dualStackComplementaryFill && ipInfo.family === "v4"
+      ? nowSec
+      : unclaimedOriginChanged
+        ? null
+        : existing?.ipv4_first_seen_ts ?? null;
+  const nextIpv6FirstSeen =
+    dualStackComplementaryFill && ipInfo.family === "v6"
+      ? nowSec
+      : unclaimedOriginChanged
+        ? null
+        : existing?.ipv6_first_seen_ts ?? null;
+  const nextLastAsn = clientAsn ?? (unclaimedOriginChanged ? null : existing?.last_asn ?? null);
+
   const region = classifyRegion(hb.lat, hb.lon);
   await env.DB.prepare(
-    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, token_hash, last_ip_hash, last_ipv4_hash, last_ipv6_hash, first_seen_ts, last_seen_ts) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, dials_json, band_ts_json, software, rig, antenna, web_url, spots_24h, token_hash, last_ip_hash, last_ipv4_hash, last_ipv6_hash, last_asn, ipv4_first_seen_ts, ipv6_first_seen_ts, first_seen_ts, last_seen_ts) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
       "ON CONFLICT(callsign) DO UPDATE SET " +
       "grid = excluded.grid, lat = excluded.lat, lon = excluded.lon, region = excluded.region, " +
       "bands_json = excluded.bands_json, dials_json = excluded.dials_json, band_ts_json = excluded.band_ts_json, " +
@@ -611,6 +662,7 @@ async function handlePostHeartbeat(request, env, nowSec) {
       "spots_24h = excluded.spots_24h, token_hash = COALESCE(skimmers.token_hash, excluded.token_hash), " +
       "last_ip_hash = COALESCE(excluded.last_ip_hash, skimmers.last_ip_hash), " +
       "last_ipv4_hash = excluded.last_ipv4_hash, last_ipv6_hash = excluded.last_ipv6_hash, " +
+      "last_asn = excluded.last_asn, ipv4_first_seen_ts = excluded.ipv4_first_seen_ts, ipv6_first_seen_ts = excluded.ipv6_first_seen_ts, " +
       "first_seen_ts = excluded.first_seen_ts, last_seen_ts = excluded.last_seen_ts"
   )
     .bind(
@@ -628,9 +680,12 @@ async function handlePostHeartbeat(request, env, nowSec) {
       hb.web_url,
       hb.spots_24h,
       tokenHashToStore,
-      ipInfo.verifiedHash,
+      nextLastIpHash,
       nextIpv4Hash,
       nextIpv6Hash,
+      nextLastAsn,
+      nextIpv4FirstSeen,
+      nextIpv6FirstSeen,
       firstSeenToStore,
       nowSec
     )
