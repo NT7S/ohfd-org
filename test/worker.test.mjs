@@ -68,6 +68,8 @@ function createMockD1() {
   db.exec(migration5Sql);
   const migration6Sql = readFileSync(new URL("../migrations/0006_skimmer_dual_stack_asn.sql", import.meta.url), "utf8");
   db.exec(migration6Sql);
+  const migration7Sql = readFileSync(new URL("../migrations/0007_space_weather_log.sql", import.meta.url), "utf8");
+  db.exec(migration7Sql);
 
   function wrapStmt(sql, params = []) {
     return {
@@ -3347,4 +3349,80 @@ test("Unclaimed dual-stack skimmer binds complementary IPv4/IPv6 on same ASN wit
   );
   assert.equal(spotV4Aged.status, 201);
   assert.equal(mock.posts.length, 1, "original aged IPv4 must continue bridging normally");
+});
+
+test("NOAA SWPC space-weather collector parses both schemas, deduplicates, serves API, and prunes >365d", async () => {
+  const { parseNoaaF107Json, parseNoaaKpJson, fetchAndStoreSpaceWeather } = await import("../src/space_weather.js");
+
+  // 1. Parser unit checks (SCN 26-21 objects + legacy 2D array + out-of-range filtering)
+  const f107 = parseNoaaF107Json([
+    { time_tag: "2026-12-30T18:00:00", flux: 142.3 },
+    { time_tag: "2026-12-30T23:00:00", flux: "155.7" },
+    { time_tag: "2026-12-31T00:00:00", flux: 9999 }, // invalid out-of-range ignored
+  ]);
+  assert.deepEqual(f107, { sfi: 155.7, timeTag: "2026-12-30T23:00:00" });
+
+  const kpObj = parseNoaaKpJson([
+    { time_tag: "2026-12-30T18:00:00", Kp: 2.33, a_running: 9 },
+    { time_tag: "2026-12-30T21:00:00", Kp: "3.67", a_running: "22" },
+  ]);
+  assert.deepEqual(kpObj, { kp: 3.67, aIndex: 22, timeTag: "2026-12-30T21:00:00" });
+
+  const kpLegacy = parseNoaaKpJson([
+    ["time_tag", "Kp", "a_running", "station_count"],
+    ["2026-12-30 18:00:00.000", "1.67", "6", "8"],
+    ["2026-12-30 21:00:00.000", "4.00", "27", "8"],
+  ]);
+  assert.deepEqual(kpLegacy, { kp: 4, aIndex: 27, timeTag: "2026-12-30 21:00:00.000" });
+
+  // 2. End-to-end 15-min cron collection, dedupe, partial-outage resilience, API read, and daily prune
+  const db = createMockD1();
+  let mode = "ok1";
+  const mockFetch = async (url) => {
+    if (url.includes("f107_cm_flux")) {
+      if (mode === "partial_f107_down") return new Response("err", { status: 503 });
+      const flux = mode === "ok2" ? 161.2 : 155.7;
+      const tag = mode === "ok2" ? "2026-12-31T02:00:00" : "2026-12-30T23:00:00";
+      return new Response(JSON.stringify([{ time_tag: tag, flux }]), { status: 200 });
+    }
+    if (url.includes("noaa-planetary-k-index")) {
+      const kpVal = mode === "partial_f107_down" ? 4.33 : 2.67;
+      const tag = mode === "partial_f107_down" ? "2026-12-31T03:00:00" : "2026-12-30T21:00:00";
+      return new Response(JSON.stringify([{ time_tag: tag, Kp: kpVal, a_running: 12 }]), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  const env = { DB: db, __fetchImpl: mockFetch };
+
+  // Run 15-min cron trigger
+  await worker.scheduled({ cron: "*/15 * * * *" }, env);
+  const res1 = await worker.fetch(new Request("https://ohfd.org/api/v1/space-weather"), env);
+  assert.equal(res1.status, 200);
+  const body1 = await res1.json();
+  assert.equal(body1.ok, true);
+  assert.equal(body1.count, 1);
+  assert.equal(body1.latest.sfi, 155.7);
+  assert.equal(body1.latest.kp, 2.67);
+  assert.equal(body1.latest.a_index, 12);
+
+  // Repeat immediately with unchanged NOAA values -> deduplicated (still 1 row)
+  const dup = await fetchAndStoreSpaceWeather({ env, nowSec: body1.latest.ts + 900, fetchImpl: mockFetch });
+  assert.equal(dup.stored, false);
+  assert.equal(dup.reason, "unchanged");
+
+  // Partial outage (F10.7 503, Kp updated) -> preserves previous SFI and stores new Kp
+  mode = "partial_f107_down";
+  const part = await fetchAndStoreSpaceWeather({ env, nowSec: body1.latest.ts + 1800, fetchImpl: mockFetch });
+  assert.equal(part.stored, true);
+  assert.equal(part.sfi, 155.7);
+  assert.equal(part.kp, 4.33);
+
+  // Insert an old >365d row and verify daily cron prunes it while keeping recent rows
+  const ancientTs = Math.floor(Date.now() / 1000) - 400 * 86400;
+  db.raw.prepare("INSERT INTO space_weather_log (ts, sfi, kp, a_index) VALUES (?, 100, 1, 4)").run(ancientTs);
+  await worker.scheduled({ cron: "0 4 * * *" }, env);
+  const res2 = await worker.fetch(new Request("https://ohfd.org/api/v1/space-weather?limit=10"), env);
+  const body2 = await res2.json();
+  assert.equal(body2.count, 2, "daily cron must prune >365d space_weather_log rows and keep recent rows");
+  assert.equal(body2.latest.kp, 4.33);
 });

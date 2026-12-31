@@ -11,6 +11,7 @@
  *   GET  /api/v1/station/:call/latest — Flat latest telemetry + station stats (Home Assistant / Grafana)
  *   POST /api/v1/spot                — Opt-in decoded OHFD spot ingestion with server-side dedupe & km/mW
  *   GET  /api/v1/bridge/stats        — Public POTA/SOTA spotter bridge audit metrics & circuit-breaker state
+ *   GET  /api/v1/space-weather       — Latest & recent NOAA SWPC solar flux (SFI) / Kp / A-index snapshots
  *   GET  /badge/:call.svg            — Live embeddable SVG telemetry status badge (QRZ / README / blog)
  *   GET  /feed/:call.xml             — Atom 1.0 telemetry & spot feed (RSS / Home Assistant / ntfy)
  *   GET  /dl/ohfd-decode-linux-<arch>.tar.gz — 302 redirect to latest release tarball (arm64 / x86_64)
@@ -42,6 +43,12 @@ import {
 } from "./validate.js";
 import { claimSpotAck, completeSpotAck, consumeAtomicCap, isMissingAckTableError } from "./bridges/ack_queue.js";
 import { dispatchSpotBridges, getAllBridgeStats } from "./bridges/dispatch.js";
+import {
+  SPACE_WEATHER_RETENTION_DAYS,
+  fetchAndStoreSpaceWeather,
+  isMissingSpaceWeatherTableError,
+  querySpaceWeather,
+} from "./space_weather.js";
 
 const MAX_HEARTBEAT_BYTES = 2048;
 const MAX_SPOT_BYTES = 4096;
@@ -1657,6 +1664,16 @@ export default {
         return await withEdgeCache(canonicalReq, ctx, 15, () => handleGetBridgeStats(env, nowSec));
       }
 
+      if (url.pathname === "/api/v1/space-weather" && request.method === "GET") {
+        const rawLimit = Number(url.searchParams.get("limit"));
+        const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(168, Math.floor(rawLimit)) : 24;
+        const canonicalReq = new Request(`${url.origin}${url.pathname}?limit=${limit}`, { method: "GET" });
+        return await withEdgeCache(canonicalReq, ctx, 60, async () => {
+          const payload = await querySpaceWeather({ env, nowSec, limit });
+          return jsonResponse(payload, 200, { "Cache-Control": "public, max-age=60" });
+        });
+      }
+
       const badgeMatch = url.pathname.match(/^\/(?:api\/v1\/)?badge\/([^/]+)\.svg$/);
       if (badgeMatch && request.method === "GET") {
         return await withEdgeCache(request, ctx, 60, () => handleGetStationBadge(badgeMatch[1], env, nowSec));
@@ -1720,11 +1737,23 @@ export default {
     }
   },
 
-  /**
-   * Daily Cron Trigger: prune expired spots, stale rate-limit windows, and long-dead skimmers.
-   */
-  async scheduled(_controller, env) {
+  // Cron Triggers:
+  //   - every 15 min ("*/15 * * * *"): fetch & store NOAA SWPC F10.7 / Kp snapshots in D1.
+  //   - daily ("0 4 * * *", or null in unit tests): retention prune across spots, skimmers, bridges, and space weather.
+  async scheduled(controller, env) {
     const nowSec = Math.floor(Date.now() / 1000);
+    const cron = typeof controller?.cron === "string" ? controller.cron.trim() : "";
+
+    if (cron === "*/15 * * * *") {
+      await fetchAndStoreSpaceWeather({
+        env,
+        nowSec,
+        fetchImpl: env.__fetchImpl || globalThis.fetch,
+        logEvent,
+      });
+      return;
+    }
+
     const retentionDays = Math.max(1, Number(env.SPOT_RETENTION_DAYS || 30));
     const spotCutoff = nowSec - retentionDays * 86400;
     const skimmerCutoff = nowSec - 30 * 86400;
@@ -1752,6 +1781,16 @@ export default {
     } catch (err) {
       if (!isMissingAckTableError(err)) throw err;
     }
+    let swDeleted = 0;
+    try {
+      const r8 = await env.DB
+        .prepare("DELETE FROM space_weather_log WHERE ts < ?")
+        .bind(nowSec - SPACE_WEATHER_RETENTION_DAYS * 86400)
+        .run();
+      swDeleted = r8.meta?.changes ?? 0;
+    } catch (err) {
+      if (!isMissingSpaceWeatherTableError(err)) throw err;
+    }
 
     logEvent("info", "cron_prune_complete", {
       spots_deleted: r1.meta?.changes ?? 0,
@@ -1761,6 +1800,7 @@ export default {
       bridge_claims_deleted: r5.meta?.changes ?? 0,
       park_cache_deleted: r6.meta?.changes ?? 0,
       ack_queue_deleted: ackDeleted,
+      space_weather_deleted: swDeleted,
     });
   },
 };

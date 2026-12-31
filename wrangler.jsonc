@@ -22,7 +22,7 @@
     { "pattern": "www.ohfd.org", "custom_domain": true }
   ],
   "triggers": {
-    "crons": ["0 4 * * *"]
+    "crons": ["0 4 * * *", "*/15 * * * *"]
   },
   "observability": {
     "enabled": true,
