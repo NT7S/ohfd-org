@@ -44,11 +44,12 @@ import {
 import { claimSpotAck, completeSpotAck, consumeAtomicCap, isMissingAckTableError } from "./bridges/ack_queue.js";
 import { dispatchSpotBridges, getAllBridgeStats } from "./bridges/dispatch.js";
 import {
-  SPACE_WEATHER_RETENTION_DAYS,
+  fetchAndStoreIonosonde,
   fetchAndStoreSpaceWeather,
-  isMissingSpaceWeatherTableError,
   querySpaceWeather,
+  snapshotSkimmerPresence,
 } from "./space_weather.js";
+import { archiveCompletedDays, pruneRetainedTablesSafely } from "./archive.js";
 
 const MAX_HEARTBEAT_BYTES = 2048;
 const MAX_SPOT_BYTES = 4096;
@@ -1738,28 +1739,77 @@ export default {
   },
 
   // Cron Triggers:
-  //   - every 15 min ("*/15 * * * *"): fetch & store NOAA SWPC F10.7 / Kp snapshots in D1.
-  //   - daily ("0 4 * * *", or null in unit tests): retention prune across spots, skimmers, bridges, and space weather.
+  //   - every 15 min ("*/15 * * * *"):
+  //       1. Fetch & store NOAA SWPC geophysical snapshot (SFI, Kp/A, Bz/Bt/speed, GOES X-ray & protons).
+  //       2. Snapshot online OHFD skimmers & active bands (`skimmer_presence_log` for ML negative examples).
+  //       3. Top-of-hour (UTC minute < 15): poll KC2G/GIRO worldwide ionosondes (`ionosonde_log`) and
+  //          catch up any completed UTC days not yet archived to `ohfd-archive` R2.
+  //   - daily ("0 4 * * *", or null in unit tests):
+  //       1. Permanently archive all completed UTC days to `ohfd-archive` R2 (verified via R2 head).
+  //       2. Safely prune hot D1 tables ONLY for UTC days confirmed archived in R2.
   async scheduled(controller, env) {
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowSec = Number.isFinite(Number(env?.__nowSec))
+      ? Math.floor(Number(env.__nowSec))
+      : Math.floor(Date.now() / 1000);
     const cron = typeof controller?.cron === "string" ? controller.cron.trim() : "";
+    const fetchImpl = env.__fetchImpl || globalThis.fetch;
 
     if (cron === "*/15 * * * *") {
       await fetchAndStoreSpaceWeather({
         env,
         nowSec,
-        fetchImpl: env.__fetchImpl || globalThis.fetch,
+        fetchImpl,
         logEvent,
       });
+      await snapshotSkimmerPresence({
+        env,
+        nowSec,
+        onlineWindowSec: ONLINE_WINDOW_SEC,
+        parseBandTsMap,
+        sortBandsCanonical,
+        safeJsonArray,
+        logEvent,
+      });
+      const isTopOfHour = Boolean(env.__forceHourly) || new Date(nowSec * 1000).getUTCMinutes() < 15;
+      if (isTopOfHour) {
+        await fetchAndStoreIonosonde({
+          env,
+          nowSec,
+          fetchImpl,
+          logEvent,
+        });
+        await archiveCompletedDays({
+          env,
+          nowSec,
+          maxDaysPerDataset: 14,
+          logEvent,
+        });
+      }
       return;
     }
 
-    const retentionDays = Math.max(1, Number(env.SPOT_RETENTION_DAYS || 30));
+    const retentionDays = Math.max(1, Number(env.SPOT_RETENTION_DAYS || 90));
     const spotCutoff = nowSec - retentionDays * 86400;
     const skimmerCutoff = nowSec - 30 * 86400;
     const rlCutoff = nowSec - 3600;
 
-    const r1 = await env.DB.prepare("DELETE FROM spots WHERE ts < ?").bind(spotCutoff).run();
+    // 1. Archive all completed UTC days to permanent R2 storage BEFORE any D1 prune.
+    const archRes = await archiveCompletedDays({
+      env,
+      nowSec,
+      maxDaysPerDataset: 30,
+      logEvent,
+    });
+
+    // 2. Prune hot D1 tables safely (refuses to delete any unarchived day when env.ARCHIVE is bound).
+    const retainedDeleted = await pruneRetainedTablesSafely({
+      env,
+      nowSec,
+      spotRetentionDays: retentionDays,
+      logEvent,
+    });
+
+    // 3. Prune operational / transient tables.
     const r2 = await env.DB.prepare("DELETE FROM skimmers WHERE last_seen_ts < ?").bind(skimmerCutoff).run();
     const r3 = await env.DB.prepare("DELETE FROM rate_limits WHERE window_ts < ?").bind(rlCutoff).run();
     const r4 = await env.DB.prepare("DELETE FROM spot_bridge_log WHERE ts < ?").bind(spotCutoff).run();
@@ -1781,26 +1831,19 @@ export default {
     } catch (err) {
       if (!isMissingAckTableError(err)) throw err;
     }
-    let swDeleted = 0;
-    try {
-      const r8 = await env.DB
-        .prepare("DELETE FROM space_weather_log WHERE ts < ?")
-        .bind(nowSec - SPACE_WEATHER_RETENTION_DAYS * 86400)
-        .run();
-      swDeleted = r8.meta?.changes ?? 0;
-    } catch (err) {
-      if (!isMissingSpaceWeatherTableError(err)) throw err;
-    }
 
     logEvent("info", "cron_prune_complete", {
-      spots_deleted: r1.meta?.changes ?? 0,
+      archived_files: archRes.archived || 0,
+      spots_deleted: retainedDeleted.spots || 0,
+      space_weather_deleted: retainedDeleted.space_weather || 0,
+      skimmer_presence_deleted: retainedDeleted.skimmer_presence || 0,
+      ionosonde_deleted: retainedDeleted.ionosonde || 0,
       skimmers_deleted: r2.meta?.changes ?? 0,
       rate_limits_deleted: r3.meta?.changes ?? 0,
       bridge_log_deleted: r4.meta?.changes ?? 0,
       bridge_claims_deleted: r5.meta?.changes ?? 0,
       park_cache_deleted: r6.meta?.changes ?? 0,
       ack_queue_deleted: ackDeleted,
-      space_weather_deleted: swDeleted,
     });
   },
 };

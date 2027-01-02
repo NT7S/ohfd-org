@@ -70,6 +70,8 @@ function createMockD1() {
   db.exec(migration6Sql);
   const migration7Sql = readFileSync(new URL("../migrations/0007_space_weather_log.sql", import.meta.url), "utf8");
   db.exec(migration7Sql);
+  const migration8Sql = readFileSync(new URL("../migrations/0008_geophysical_and_archive.sql", import.meta.url), "utf8");
+  db.exec(migration8Sql);
 
   function wrapStmt(sql, params = []) {
     return {
@@ -3425,4 +3427,183 @@ test("NOAA SWPC space-weather collector parses both schemas, deduplicates, serve
   const body2 = await res2.json();
   assert.equal(body2.count, 2, "daily cron must prune >365d space_weather_log rows and keep recent rows");
   assert.equal(body2.latest.kp, 4.33);
+});
+
+test("enriched geophysical collectors (solar wind, GOES X-ray/protons, KC2G ionosonde, skimmer presence) + archive-before-prune R2", async () => {
+  const { gunzipSync } = await import("node:zlib");
+  const {
+    parseNoaaSwMagJson,
+    parseNoaaSwSpeedJson,
+    parseNoaaGoesXrayJson,
+    parseNoaaGoesProtonJson,
+    parseKc2gStationsJson,
+    xrayFluxToClass,
+  } = await import("../src/space_weather.js");
+
+  // 1. Parser verification
+  assert.equal(xrayFluxToClass(1.36e-6), "C1.4");
+  assert.equal(xrayFluxToClass(2.5e-5), "M2.5");
+  assert.equal(xrayFluxToClass(1.2e-4), "X1.2");
+  assert.deepEqual(
+    parseNoaaSwMagJson([{ bt: 5.4, bz_gsm: -3.2, time_tag: "2027-01-02T00:40:00Z" }]),
+    { bt: 5.4, bzGsm: -3.2, timeTag: "2027-01-02T00:40:00Z" }
+  );
+  assert.deepEqual(
+    parseNoaaSwSpeedJson([{ proton_speed: 539.1, time_tag: "2027-01-02T00:40:00Z" }]),
+    { swSpeed: 539.1, timeTag: "2027-01-02T00:40:00Z" }
+  );
+  const xr = parseNoaaGoesXrayJson([
+    { time_tag: "2027-01-02T00:41:00Z", flux: 1.82e-8, energy: "0.05-0.4nm" },
+    { time_tag: "2027-01-02T00:41:00Z", flux: 1.36e-6, energy: "0.1-0.8nm" },
+  ]);
+  assert.equal(xr.xrayClass, "C1.4");
+  assert.equal(xr.xrayShort, 1.82e-8);
+  const pr = parseNoaaGoesProtonJson([
+    { time_tag: "2027-01-02T00:35:00Z", flux: 2.45, energy: ">=10 MeV" },
+    { time_tag: "2027-01-02T00:35:00Z", flux: 0.21, energy: ">=100 MeV" },
+  ]);
+  assert.equal(pr.proton10mev, 2.45);
+  assert.equal(pr.proton100mev, 0.21);
+
+  const nowSec = Math.floor(Date.parse("2027-01-02T04:00:00Z") / 1000);
+  const kc = parseKc2gStationsJson(
+    [
+      {
+        time: "2027-01-02T03:45:00",
+        fof2: 6.2,
+        mufd: 21.5,
+        hmf2: 245.1,
+        foes: 2.3,
+        tec: 18.4,
+        cs: 85,
+        source: "giro",
+        station: { code: "BC840", name: "Boulder", latitude: "40.0", longitude: "254.7" },
+      },
+      {
+        time: "2025-01-01T00:00:00", // stale -> filtered out
+        fof2: 5.0,
+        cs: 100,
+        station: { code: "OLD01", name: "Stale", latitude: "40.0", longitude: "10.0" },
+      },
+    ],
+    nowSec
+  );
+  assert.equal(kc.length, 1);
+  assert.equal(kc[0].stationCode, "BC840");
+  assert.equal(kc[0].lon, -105.3); // wrapped 254.7 -> -105.3
+
+  // 2. End-to-end 15-min + hourly collection + R2 archive-before-prune invariant
+  const db = createMockD1();
+  const r2Store = new Map();
+  let failR2Put = false;
+  const mockR2 = {
+    async put(key, body, opts = {}) {
+      if (failR2Put) throw new Error("Simulated R2 outage");
+      const bytes = typeof body === "string" ? new TextEncoder().encode(body) : new Uint8Array(body);
+      r2Store.set(key, { bytes, size: bytes.byteLength, opts });
+      return { key, size: bytes.byteLength };
+    },
+    async head(key) {
+      const obj = r2Store.get(key);
+      return obj ? { key, size: obj.size, customMetadata: obj.opts?.customMetadata } : null;
+    },
+    async get(key) {
+      const obj = r2Store.get(key);
+      return obj ? { arrayBuffer: async () => obj.bytes.buffer.slice(obj.bytes.byteOffset, obj.bytes.byteOffset + obj.bytes.byteLength) } : null;
+    },
+  };
+
+  // Seed one online skimmer + one old spot (100 days old) + one yesterday spot + one today spot
+  const oldDaySec = Math.floor(Date.parse("2026-09-20T12:00:00Z") / 1000);
+  const yestSec = Math.floor(Date.parse("2027-01-01T15:00:00Z") / 1000);
+  db.raw.prepare(
+    "INSERT INTO skimmers (callsign, grid, lat, lon, region, bands_json, band_ts_json, first_seen_ts, last_seen_ts) " +
+      "VALUES ('KD0CQ', 'EM38hi', 38.35, -93.38, 'NA', '[\"20m\"]', ?, ?, ?)"
+  ).run(JSON.stringify({ "20m": { ts: nowSec - 60, dial_hz: 14085000 } }), nowSec - 3600, nowSec - 60);
+
+  db.raw.prepare(
+    "INSERT INTO spots (dedupe_key, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw) " +
+      "VALUES ('old1', ?, 'NT7S', 2, 'CN85kb', 27, 'OHFD60', 2, '{\"temp_c\":6.5}', 'KD0CQ', 'EM38hi', '20m', 14087565, -22.6, 2563.3, 5.1)"
+  ).run(oldDaySec);
+  db.raw.prepare(
+    "INSERT INTO spots (dedupe_key, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw) " +
+      "VALUES ('yest1', ?, 'NT7S', 2, 'CN85kb', 27, 'OHFD60', 2, '{\"temp_c\":6.0}', 'KD0CQ', 'EM38hi', '20m', 14087565, -22.0, 2563.3, 5.1)"
+  ).run(yestSec);
+  db.raw.prepare(
+    "INSERT INTO spots (dedupe_key, ts, tx_call, tx_ssid, tx_grid, tx_pwr_dbm, tier, schema_id, telemetry_json, rx_call, rx_grid, band, freq_hz, snr_db, distance_km, km_per_mw) " +
+      "VALUES ('today1', ?, 'NT7S', 2, 'CN85kb', 27, 'OHFD120', 2, NULL, 'KD0CQ', 'EM38hi', '20m', 14087565, -18.0, 2563.3, 5.1)"
+  ).run(nowSec - 120);
+
+  const mockFetch = async (url) => {
+    if (url.includes("f107_cm_flux")) return new Response(JSON.stringify([{ time_tag: "2027-01-02T00:00:00", flux: 112.0 }]));
+    if (url.includes("noaa-planetary-k-index")) return new Response(JSON.stringify([{ time_tag: "2027-01-02T00:00:00", Kp: 4.0, a_running: 27 }]));
+    if (url.includes("solar-wind-mag-field")) return new Response(JSON.stringify([{ bt: 5, bz_gsm: -2, time_tag: "2027-01-02T03:55:00Z" }]));
+    if (url.includes("solar-wind-speed")) return new Response(JSON.stringify([{ proton_speed: 539, time_tag: "2027-01-02T03:55:00Z" }]));
+    if (url.includes("xrays-6-hour")) return new Response(JSON.stringify([{ time_tag: "2027-01-02T03:55:00Z", flux: 1.36e-6, energy: "0.1-0.8nm" }]));
+    if (url.includes("integral-protons-6-hour")) return new Response(JSON.stringify([{ time_tag: "2027-01-02T03:55:00Z", flux: 1.25, energy: ">=10 MeV" }]));
+    if (url.includes("prop.kc2g.com")) {
+      return new Response(
+        JSON.stringify([
+          {
+            time: "2027-01-02T03:45:00",
+            fof2: 6.2,
+            mufd: 21.5,
+            hmf2: 245.1,
+            cs: 85,
+            source: "giro",
+            station: { code: "BC840", name: "Boulder", latitude: "40.0", longitude: "254.7" },
+          },
+        ])
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  // Run 15-min cron (top-of-hour = true) with R2 outage -> data stored in D1, archive fails safely
+  failR2Put = true;
+  const env = { DB: db, ARCHIVE: mockR2, SPOT_RETENTION_DAYS: "90", __fetchImpl: mockFetch, __nowSec: nowSec };
+  await worker.scheduled({ cron: "*/15 * * * *" }, env);
+
+  const swResp = await (await worker.fetch(new Request("https://ohfd.org/api/v1/space-weather"), env)).json();
+  assert.equal(swResp.latest.bz_gsm, -2);
+  assert.equal(swResp.latest.bt, 5);
+  assert.equal(swResp.latest.sw_speed, 539);
+  assert.equal(swResp.latest.xray_class, "C1.4");
+  assert.equal(swResp.latest.proton_10mev, 1.25);
+
+  const presCnt = db.raw.prepare("SELECT COUNT(*) AS c FROM skimmer_presence_log").get().c;
+  const ionoCnt = db.raw.prepare("SELECT COUNT(*) AS c FROM ionosonde_log").get().c;
+  assert.equal(presCnt, 1, "online skimmer presence must be snapshotted");
+  assert.equal(ionoCnt, 1, "fresh KC2G ionosonde sounding must be stored");
+
+  // Run daily prune while R2 is DOWN -> old 100d spot MUST NOT be deleted!
+  await worker.scheduled({ cron: "0 4 * * *" }, env);
+  assert.equal(
+    db.raw.prepare("SELECT COUNT(*) AS c FROM spots").get().c,
+    3,
+    "archive-before-prune MUST NOT delete old spots when R2 archive failed"
+  );
+
+  // Restore R2 and run daily cron -> archives 2026-09-20 & 2027-01-01 (not today 2027-01-02), then prunes only 2026-09-20!
+  failR2Put = false;
+  await worker.scheduled({ cron: "0 4 * * *" }, env);
+
+  assert.ok(r2Store.has("v1/spots/2026/09/spots-2026-09-20.ndjson.gz"), "old day archived to R2");
+  assert.ok(r2Store.has("v1/spots/2027/01/spots-2027-01-01.ndjson.gz"), "yesterday archived to R2");
+  assert.ok(!r2Store.has("v1/spots/2027/01/spots-2027-01-02.ndjson.gz"), "incomplete today must not be archived yet");
+  assert.ok(r2Store.has("v1/manifest.json"), "R2 manifest updated");
+
+  // Verify gzipped NDJSON round-trip integrity
+  const gzObj = r2Store.get("v1/spots/2026/09/spots-2026-09-20.ndjson.gz");
+  const text = gunzipSync(gzObj.bytes).toString("utf8").trim();
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.dedupe_key, "old1");
+  assert.equal(parsed.telemetry.temp_c, 6.5);
+
+  // Verify D1 now pruned ONLY the archived >90d spot, keeping yesterday + today
+  const remainingKeys = db.raw
+    .prepare("SELECT dedupe_key FROM spots ORDER BY ts ASC")
+    .all()
+    .map((r) => r.dedupe_key);
+  assert.deepEqual(remainingKeys, ["yest1", "today1"]);
 });

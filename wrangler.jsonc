@@ -17,6 +17,12 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "ARCHIVE",
+      "bucket_name": "ohfd-archive"
+    }
+  ],
   "routes": [
     { "pattern": "ohfd.org", "custom_domain": true },
     { "pattern": "www.ohfd.org", "custom_domain": true }
@@ -39,7 +45,7 @@
   "vars": {
     "SITE_NAME": "OHFD Live",
     "PRIMARY_HOST": "ohfd.org",
-    "SPOT_RETENTION_DAYS": "30",
+    "SPOT_RETENTION_DAYS": "90",
     "POTA_BRIDGE_MODE": "canary",
     "POTA_CANARY_CALLS": "NT7S,NT7S/P",
     "POTA_CANARY_SKIMMERS": "NT7S",
